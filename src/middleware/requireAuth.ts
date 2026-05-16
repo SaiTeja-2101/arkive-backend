@@ -1,10 +1,7 @@
 import type { Request, Response, NextFunction } from "express";
-import { createClient } from "@supabase/supabase-js";
-import { env } from "../env.js";
-
-const admin = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
-  auth: { autoRefreshToken: false, persistSession: false },
-});
+import { supabaseAdmin as admin } from "../lib/supabase-admin.js";
+import { db } from "../db/client.js";
+import { users } from "../db/schema.js";
 
 export type AuthedUser = {
   id: string;
@@ -21,6 +18,10 @@ declare global {
     }
   }
 }
+
+// Upsert cache: skip DB write if we've synced this user recently in this process.
+const SYNC_TTL_MS = 60_000;
+const recentlySynced = new Map<string, number>();
 
 export async function requireAuth(
   req: Request,
@@ -40,18 +41,45 @@ export async function requireAuth(
   }
 
   const meta = (data.user.user_metadata ?? {}) as Record<string, unknown>;
+  const fullName =
+    (meta.full_name as string | undefined) ??
+    (meta.name as string | undefined) ??
+    null;
+  const avatarUrl =
+    (meta.avatar_url as string | undefined) ??
+    (meta.picture as string | undefined) ??
+    null;
+
   req.user = {
     id: data.user.id,
     email: data.user.email,
-    fullName:
-      (meta.full_name as string | undefined) ??
-      (meta.name as string | undefined) ??
-      null,
-    avatarUrl:
-      (meta.avatar_url as string | undefined) ??
-      (meta.picture as string | undefined) ??
-      null,
+    fullName,
+    avatarUrl,
   };
+
+  // Ensure the local users row exists for FKs from other tables.
+  const lastSync = recentlySynced.get(data.user.id);
+  const now = Date.now();
+  if (!lastSync || now - lastSync > SYNC_TTL_MS) {
+    await db
+      .insert(users)
+      .values({
+        id: data.user.id,
+        email: data.user.email,
+        fullName,
+        avatarUrl,
+      })
+      .onConflictDoUpdate({
+        target: users.id,
+        set: {
+          email: data.user.email,
+          fullName,
+          avatarUrl,
+          updatedAt: new Date(),
+        },
+      });
+    recentlySynced.set(data.user.id, now);
+  }
 
   next();
 }
