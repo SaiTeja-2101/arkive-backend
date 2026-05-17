@@ -8,6 +8,7 @@ import { requireAuth } from "../middleware/requireAuth.js";
 import { supabaseAdmin } from "../lib/supabase-admin.js";
 import { ah } from "../lib/asyncHandler.js";
 import { env } from "../env.js";
+import { getBoss, QUEUE, type ExtractPayload } from "../jobs/queue.js";
 
 export const filesRouter = Router();
 
@@ -117,13 +118,21 @@ filesRouter.post("/commit", ah(async (req, res) => {
     return res.status(404).json({ error: "not_found" });
   }
 
-  // Phase 2 will set status='extracting' here and enqueue a job.
-  // For now we mark it ready so the UI can show it.
   const [updated] = await db
     .update(fileObjects)
-    .set({ status: "ready" })
+    .set({ status: "extracting" })
     .where(eq(fileObjects.id, row.id))
     .returning();
+
+  // Hand off to the background worker. We don't block on this — if enqueue
+  // fails (e.g. queue not ready yet), the file stays in 'extracting' and we
+  // log; a future "retry extraction" admin action can recover.
+  try {
+    const payload: ExtractPayload = { fileId: updated.id };
+    await getBoss().send(QUEUE.EXTRACT, payload);
+  } catch (err) {
+    console.error("[commit] failed to enqueue extract job", err);
+  }
 
   return res.json({ file: updated });
 }));
@@ -140,6 +149,29 @@ filesRouter.get("/", ah(async (req, res) => {
     .orderBy(desc(fileObjects.createdAt))
     .limit(200);
   res.json({ files: rows });
+}));
+
+/* -------------------------------------------------------------------------- */
+/* GET /api/files/:id — single file (used by the frontend to poll status)      */
+/* -------------------------------------------------------------------------- */
+filesRouter.get("/:id", ah(async (req, res) => {
+  const u = req.user!;
+  const [row] = await db
+    .select()
+    .from(fileObjects)
+    .where(
+      and(
+        eq(fileObjects.id, req.params.id),
+        eq(fileObjects.userId, u.id),
+        isNull(fileObjects.deletedAt),
+      ),
+    )
+    .limit(1);
+
+  if (!row) {
+    return res.status(404).json({ error: "not_found" });
+  }
+  res.json({ file: row });
 }));
 
 /* -------------------------------------------------------------------------- */

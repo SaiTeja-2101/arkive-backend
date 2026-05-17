@@ -3,6 +3,9 @@ import cors from "cors";
 import { env } from "./env.js";
 import { meRouter } from "./routes/me.js";
 import { filesRouter } from "./routes/files.js";
+import { searchRouter } from "./routes/search.js";
+import { startBoss, stopBoss } from "./jobs/queue.js";
+import { registerExtractWorker } from "./jobs/extract.js";
 
 const app = express();
 
@@ -20,6 +23,7 @@ app.get("/health", (_req, res) => {
 
 app.use("/api", meRouter);
 app.use("/api/files", filesRouter);
+app.use("/api/search", searchRouter);
 
 const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
   console.error("[error]", err);
@@ -28,6 +32,25 @@ const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
 };
 app.use(errorHandler);
 
-app.listen(env.PORT, () => {
-  console.log(`arkive-backend listening on http://localhost:${env.PORT}`);
+async function main() {
+  const boss = await startBoss();
+  await registerExtractWorker(boss);
+
+  const server = app.listen(env.PORT, () => {
+    console.log(`arkive-backend listening on http://localhost:${env.PORT}`);
+  });
+
+  const shutdown = async (signal: string) => {
+    console.log(`\n[${signal}] shutting down...`);
+    server.close();
+    await stopBoss();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+}
+
+main().catch((err) => {
+  console.error("[boot] fatal", err);
+  process.exit(1);
 });

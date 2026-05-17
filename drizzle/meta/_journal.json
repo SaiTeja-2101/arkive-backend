@@ -8,6 +8,13 @@
       "when": 1778929540228,
       "tag": "0000_phase0_files_chunks_collections",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1779100000000,
+      "tag": "0001_search_index",
+      "breakpoints": true
     }
   ]
 }
