@@ -6,9 +6,11 @@ import { env } from "../env.js";
 /* -------------------------------------------------------------------------- */
 export const QUEUE = {
   EXTRACT: "extract-file",
+  EMBED: "embed-file",
 } as const;
 
 export type ExtractPayload = { fileId: string };
+export type EmbedPayload = { fileId: string };
 
 /* -------------------------------------------------------------------------- */
 /* Singleton — pg-boss connects on start() and maintains its own pool. We      */
@@ -42,6 +44,12 @@ export async function startBoss(): Promise<PgBoss> {
     // createQueue is idempotent — safe to call on every boot.
     // Retry settings live on the queue (and can be overridden per-job).
     await boss.createQueue(QUEUE.EXTRACT, {
+      policy: "standard",
+      retryLimit: 3,
+      retryDelay: 30,
+      retryBackoff: true,
+    });
+    await boss.createQueue(QUEUE.EMBED, {
       policy: "standard",
       retryLimit: 3,
       retryDelay: 30,

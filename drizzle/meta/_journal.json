@@ -15,6 +15,13 @@
       "when": 1779100000000,
       "tag": "0001_search_index",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1779200000000,
+      "tag": "0002_vector_index",
+      "breakpoints": true
     }
   ]
 }

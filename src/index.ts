@@ -4,8 +4,10 @@ import { env } from "./env.js";
 import { meRouter } from "./routes/me.js";
 import { filesRouter } from "./routes/files.js";
 import { searchRouter } from "./routes/search.js";
+import { chatsRouter } from "./routes/chats.js";
 import { startBoss, stopBoss } from "./jobs/queue.js";
 import { registerExtractWorker } from "./jobs/extract.js";
+import { registerEmbedWorker } from "./jobs/embed.js";
 
 const app = express();
 
@@ -24,6 +26,7 @@ app.get("/health", (_req, res) => {
 app.use("/api", meRouter);
 app.use("/api/files", filesRouter);
 app.use("/api/search", searchRouter);
+app.use("/api/chats", chatsRouter);
 
 const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
   console.error("[error]", err);
@@ -35,6 +38,7 @@ app.use(errorHandler);
 async function main() {
   const boss = await startBoss();
   await registerExtractWorker(boss);
+  await registerEmbedWorker(boss);
 
   const server = app.listen(env.PORT, () => {
     console.log(`arkive-backend listening on http://localhost:${env.PORT}`);
