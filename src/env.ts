@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { z } from "zod";
+import ffmpegStatic from "ffmpeg-static";
 
 const schema = z.object({
   PORT: z.coerce.number().default(4000),
@@ -38,8 +39,11 @@ const schema = z.object({
     .string()
     .min(1)
     .default("mistralai/voxtral-small-24b-2507"),
-  // ffmpeg binary. Default assumes it's on PATH (e.g. `winget install Gyan.FFmpeg`).
-  FFMPEG_PATH: z.string().min(1).default("ffmpeg"),
+  // ffmpeg binary. Defaults to the bundled `ffmpeg-static` binary so it works on
+  // hosts without a system ffmpeg (e.g. Render's native Node runtime); falls back
+  // to PATH if ffmpeg-static is somehow unavailable. Override to a system path if
+  // you prefer your own build.
+  FFMPEG_PATH: z.string().min(1).default(ffmpegStatic ?? "ffmpeg"),
 });
 
 const parsed = schema.safeParse(process.env);

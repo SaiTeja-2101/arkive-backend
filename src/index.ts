@@ -17,6 +17,9 @@ import { registerPurgeTrashWorker } from "./jobs/purge-trash.js";
 
 const app = express();
 
+// Don't advertise the framework.
+app.disable("x-powered-by");
+
 app.use(
   cors({
     origin: env.CORS_ORIGIN,
