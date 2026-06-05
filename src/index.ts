@@ -5,9 +5,14 @@ import { meRouter } from "./routes/me.js";
 import { filesRouter } from "./routes/files.js";
 import { searchRouter } from "./routes/search.js";
 import { chatsRouter } from "./routes/chats.js";
+import { collectionsRouter } from "./routes/collections.js";
+import { suggestionsRouter } from "./routes/suggestions.js";
+import { storageRouter } from "./routes/storage.js";
+import { sharesRouter, publicShareRouter } from "./routes/shares.js";
 import { startBoss, stopBoss } from "./jobs/queue.js";
 import { registerExtractWorker } from "./jobs/extract.js";
 import { registerEmbedWorker } from "./jobs/embed.js";
+import { registerCategorizeWorker } from "./jobs/categorize.js";
 
 const app = express();
 
@@ -27,6 +32,12 @@ app.use("/api", meRouter);
 app.use("/api/files", filesRouter);
 app.use("/api/search", searchRouter);
 app.use("/api/chats", chatsRouter);
+app.use("/api/collections", collectionsRouter);
+app.use("/api/suggestions", suggestionsRouter);
+app.use("/api/storage", storageRouter);
+app.use("/api/shares", sharesRouter);
+// Public, unauthenticated — must NOT sit behind requireAuth.
+app.use("/api/share", publicShareRouter);
 
 const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
   console.error("[error]", err);
@@ -39,6 +50,7 @@ async function main() {
   const boss = await startBoss();
   await registerExtractWorker(boss);
   await registerEmbedWorker(boss);
+  await registerCategorizeWorker(boss);
 
   const server = app.listen(env.PORT, () => {
     console.log(`arkive-backend listening on http://localhost:${env.PORT}`);

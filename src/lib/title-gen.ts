@@ -1,4 +1,4 @@
-import { env } from "../env.js";
+import { oneShotText } from "./gemini-text.js";
 
 /* -------------------------------------------------------------------------- */
 /* Title generation — one-shot Gemini call after a chat's first answer lands. */
@@ -9,54 +9,48 @@ import { env } from "../env.js";
 /* the latency cost is negligible and it runs in the background anyway.       */
 /* -------------------------------------------------------------------------- */
 
-const MODEL = "models/gemini-2.5-flash";
-const BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
-
-const PROMPT_PREFIX = `Generate a short title (3 to 5 words) summarising the topic of this conversation. Use plain title-case English. Do not use quotation marks or trailing punctuation. Output the title only.
+const PROMPT_PREFIX = `Write a short 3-to-5-word title naming the TOPIC or GOAL of the user's request below — what they're trying to find or do. Title the user's intent, NOT whether it succeeded. Use plain Title Case. Never produce negative/error phrases like "Not Found", "No Results", "Error", or "Unavailable". No quotation marks, no trailing punctuation. Output the title only.
 
 `;
 
+/** Title Case the first few words of a string — a sane question-based fallback. */
+function titleFromQuestion(question: string): string {
+  const words = question
+    .trim()
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 6);
+  if (words.length === 0) return "New chat";
+  return words
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ")
+    .slice(0, 60);
+}
+
+// Reject model titles that describe failure rather than the topic — a refusal
+// answer used to leak titles like "Photo Not Found".
+const BAD_TITLE = /\b(not found|no results?|couldn'?t find|unavailable|error|n\/a|none)\b/i;
+
 /**
- * Returns a short title for the conversation. Falls back to a truncation of
- * the original question on any failure — never throws to the caller.
+ * Returns a short title for the conversation, derived from the user's question
+ * (the answer can be a refusal, which must not poison the title). Falls back to
+ * a Title-Cased slice of the question on any failure — never throws.
  */
 export async function generateTitle(
   question: string,
-  answerPreview: string,
+  _answerPreview: string,
 ): Promise<string> {
-  const safeFallback = question.trim().slice(0, 40) || "New chat";
+  const fallback = titleFromQuestion(question);
 
-  const prompt =
-    PROMPT_PREFIX +
-    `Question: ${question.slice(0, 400)}\n` +
-    `Answer (first 200 chars): ${answerPreview.slice(0, 200)}`;
+  const prompt = PROMPT_PREFIX + `User request: ${question.slice(0, 400)}`;
 
   try {
-    const res = await fetch(`${BASE_URL}/${MODEL}:generateContent`, {
-      method: "POST",
-      headers: {
-        "x-goog-api-key": env.GEMINI_API_KEY,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          temperature: 0.4,
-          maxOutputTokens: 32,
-          thinkingConfig: { thinkingBudget: 0 },
-        },
-      }),
+    const raw = await oneShotText(prompt, {
+      temperature: 0.3,
+      maxOutputTokens: 24,
     });
-
-    if (!res.ok) return safeFallback;
-
-    const body = (await res.json()) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-    };
-
-    const raw = body.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
     const cleaned = raw
       .replace(/^["'`]+|["'`]+$/g, "")
       .replace(/[\r\n]+/g, " ")
@@ -65,8 +59,9 @@ export async function generateTitle(
       .trim()
       .slice(0, 60);
 
-    return cleaned || safeFallback;
+    if (!cleaned || BAD_TITLE.test(cleaned)) return fallback;
+    return cleaned;
   } catch {
-    return safeFallback;
+    return fallback;
   }
 }

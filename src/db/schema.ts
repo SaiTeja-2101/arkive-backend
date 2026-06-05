@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  type AnyPgColumn,
   bigint,
   customType,
   index,
@@ -74,11 +75,21 @@ export const fileObjects = pgTable(
     sha256: text("sha256").notNull(),
     storagePath: text("storage_path").notNull(),
     extractedText: text("extracted_text"),
+    // File-level centroid (mean of chunks). Maintained by the embed worker
+    // after chunks land. Null until embedding finishes; null on files that
+    // never produce chunks (images, failed extraction). Indexed via HNSW in
+    // drizzle/0004_dedup_suggestions.sql for near-duplicate search.
+    embedding: vector("embedding", { dimensions: 768 }),
     status: fileStatus("status").default("uploaded").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    // Set to NOW() whenever the file is opened in the viewer (via
+    // POST /api/files/:id/open). Distinct from created_at (upload time); the
+    // dashboard's "Recently opened" / Recent view sort by this. See
+    // drizzle/0005_last_opened.sql.
+    lastOpenedAt: timestamp("last_opened_at", { withTimezone: true }),
     // Maintained by Postgres via the GENERATED ALWAYS AS expression installed
     // in drizzle/0001_search_index.sql. Application code never writes to this
     // column — it is read directly via raw SQL in routes/search.ts.
@@ -87,6 +98,7 @@ export const fileObjects = pgTable(
   (t) => [
     index("file_objects_user_id_idx").on(t.userId),
     index("file_objects_status_idx").on(t.status),
+    index("file_objects_user_last_opened_idx").on(t.userId, t.lastOpenedAt.desc()),
     // Per-user dedup: a user cannot have two non-deleted files with the same sha256.
     uniqueIndex("file_objects_user_sha256_unique")
       .on(t.userId, t.sha256)
@@ -135,12 +147,23 @@ export const collections = pgTable(
     name: text("name").notNull(),
     slug: text("slug").notNull(),
     kind: collectionKind("kind").default("manual").notNull(),
+    // Parent folder (self-reference). NULL = top-level. Only manual collections
+    // (folders) nest; auto-collections stay flat with parent_id NULL.
+    parentId: uuid("parent_id").references(
+      (): AnyPgColumn => collections.id,
+      { onDelete: "cascade" },
+    ),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
   },
   (t) => [
-    uniqueIndex("collections_user_slug_unique").on(t.userId, t.slug),
+    // Slug uniqueness is auto-collection-only so manual folders can repeat names
+    // across different parents (and the categoriser keeps its ON CONFLICT upsert).
+    uniqueIndex("collections_user_slug_auto_unique")
+      .on(t.userId, t.slug)
+      .where(sql`kind = 'auto'`),
+    index("collections_parent_id_idx").on(t.parentId),
   ],
 );
 
@@ -204,6 +227,10 @@ export type SourceRef = {
   fileId: string;
   name: string;
   snippets: string[];
+  /** File type + size, surfaced on the chat source card. Optional for back-compat
+   * with messages persisted before these were captured. */
+  mime?: string;
+  size?: number;
 };
 
 export const chatMessages = pgTable(
@@ -227,3 +254,83 @@ export const chatMessages = pgTable(
 
 export type ChatMessage = typeof chatMessages.$inferSelect;
 export type NewChatMessage = typeof chatMessages.$inferInsert;
+
+/* -------------------------------------------------------------------------- */
+/* suggestions — "Arkive noticed something" cards.                             */
+/*                                                                             */
+/* Generic over kind:                                                          */
+/*   duplicate — { fileA, fileB, similarity }  (canonical: fileA < fileB)     */
+/*   stale     — { fileIds: string[], olderThanDays: number }                 */
+/* -------------------------------------------------------------------------- */
+export type DuplicateSuggestionPayload = {
+  fileA: string;
+  fileB: string;
+  similarity: number;
+};
+
+export type StaleSuggestionPayload = {
+  fileIds: string[];
+  olderThanDays: number;
+};
+
+export type SuggestionPayload =
+  | DuplicateSuggestionPayload
+  | StaleSuggestionPayload;
+
+export const suggestions = pgTable(
+  "suggestions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["duplicate", "stale"] }).notNull(),
+    payload: jsonb("payload").$type<SuggestionPayload>().notNull(),
+    status: text("status", {
+      enum: ["active", "dismissed", "resolved"],
+    })
+      .default("active")
+      .notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  },
+  (t) => [index("suggestions_user_status_idx").on(t.userId, t.status)],
+);
+
+export type Suggestion = typeof suggestions.$inferSelect;
+export type NewSuggestion = typeof suggestions.$inferInsert;
+
+/* -------------------------------------------------------------------------- */
+/* share_links — public, token-based file shares (Phase 10)                    */
+/*                                                                             */
+/* A link is "active" when revoked_at IS NULL AND (expires_at IS NULL OR in    */
+/* the future). The unauthenticated GET /api/share/:token route resolves a     */
+/* token to a short-lived signed download URL. See drizzle/0006_share_links.sql*/
+/* -------------------------------------------------------------------------- */
+export const shareLinks = pgTable(
+  "share_links",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    fileId: uuid("file_id")
+      .notNull()
+      .references(() => fileObjects.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    token: text("token").notNull().unique(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("share_links_file_id_idx").on(t.fileId),
+    index("share_links_user_id_idx").on(t.userId),
+  ],
+);
+
+export type ShareLink = typeof shareLinks.$inferSelect;
+export type NewShareLink = typeof shareLinks.$inferInsert;

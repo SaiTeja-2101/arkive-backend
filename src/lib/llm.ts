@@ -10,7 +10,7 @@ import { env } from "../env.js";
 /* Switching to a different model later is a one-line change at the top.       */
 /* -------------------------------------------------------------------------- */
 
-const MODEL = "models/gemini-2.5-flash";
+const MODEL = env.GEMINI_MODEL;
 const BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
 export type ChatTurn = {

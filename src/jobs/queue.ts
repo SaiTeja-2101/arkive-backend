@@ -7,10 +7,12 @@ import { env } from "../env.js";
 export const QUEUE = {
   EXTRACT: "extract-file",
   EMBED: "embed-file",
+  CATEGORIZE: "categorize-file",
 } as const;
 
 export type ExtractPayload = { fileId: string };
 export type EmbedPayload = { fileId: string };
+export type CategorizePayload = { fileId: string };
 
 /* -------------------------------------------------------------------------- */
 /* Singleton — pg-boss connects on start() and maintains its own pool. We      */
@@ -48,8 +50,19 @@ export async function startBoss(): Promise<PgBoss> {
       retryLimit: 3,
       retryDelay: 30,
       retryBackoff: true,
+      // Audio/video transcription (ffmpeg + Voxtral) is far slower than a PDF
+      // parse — a long recording can take several minutes. Raise the in-flight
+      // expiry well above the 15-min default so the job isn't reclaimed and
+      // re-run mid-transcription.
+      expireInSeconds: 1800,
     });
     await boss.createQueue(QUEUE.EMBED, {
+      policy: "standard",
+      retryLimit: 3,
+      retryDelay: 30,
+      retryBackoff: true,
+    });
+    await boss.createQueue(QUEUE.CATEGORIZE, {
       policy: "standard",
       retryLimit: 3,
       retryDelay: 30,

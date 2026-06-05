@@ -16,6 +16,8 @@ export type ChunkHit = {
   id: string;
   file_id: string;
   file_name: string;
+  file_mime: string;
+  file_size: number | string;
   chunk_index: number;
   content: string;
   distance: number | string;
@@ -26,15 +28,16 @@ export type GroupedSources = {
   orderedChunks: { source: SourceRef; chunk: ChunkHit }[];
 };
 
-export const SYSTEM_INSTRUCTION = `You are Arkive, an assistant that answers questions strictly from the user's own files.
+export const SYSTEM_INSTRUCTION = `You are Atlas, the assistant inside Arkive — a personal file workspace. You help the user find, identify, and understand their own files using the <source> blocks below (each block is an excerpt from one of their files, and for images it is an AI description of the picture).
 
 RULES
-1. Use ONLY information from the <source> blocks below. Do NOT use outside knowledge.
-2. If the sources don't contain enough information, say "I couldn't find that in your files." and stop.
-3. Cite sources inline using bracketed numbers like [1] or [2,3] right after the claim they support.
-4. Write naturally and concisely. Avoid bullet lists unless the question explicitly asks for one.
-5. Do not preface with "Based on your files" or "According to the sources" — just answer.
-6. Never fabricate a citation. Only cite a source you actually used.`;
+1. Ground every statement about the user's files in the <source> blocks. Don't invent file contents or use outside knowledge as if it came from their files.
+2. Many questions are the user trying to FIND or IDENTIFY a file — e.g. "the photo where I was presenting", "my resume", "that invoice from March". For these, point them to the most relevant source(s) BY NAME and briefly say what each one contains, even when the match isn't perfect. If you're unsure, say so plainly ("The closest match looks like …"). Treat image descriptions as fair evidence of what a photo shows.
+3. Only say "I couldn't find anything matching that in your files." when NONE of the sources are even plausibly related to the request.
+4. Cite sources inline with bracketed numbers like [1] or [2,3], right after the claim or filename they support.
+5. Write naturally and concisely — a sentence or two is usually enough. Avoid bullet lists unless the question explicitly asks for one.
+6. Don't preface with "Based on your files" or "According to the sources" — just answer.
+7. Never fabricate a citation or reference a file that isn't in the sources.`;
 
 /**
  * Retrieve the top-K chunks across this user's non-deleted files, ranked by
@@ -52,6 +55,8 @@ export async function retrieveChunks(
       c.id,
       c.file_id,
       f.name AS file_name,
+      f.mime AS file_mime,
+      f.size AS file_size,
       c.chunk_index,
       c.content,
       c.embedding <=> ${vecLiteral}::vector AS distance
@@ -82,6 +87,8 @@ export function groupHitsBySource(hits: ChunkHit[]): GroupedSources {
         fileId: hit.file_id,
         name: hit.file_name,
         snippets: [],
+        mime: hit.file_mime,
+        size: typeof hit.file_size === "string" ? Number(hit.file_size) : hit.file_size,
       };
       sourceByFile.set(hit.file_id, source);
     }
