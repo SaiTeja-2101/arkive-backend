@@ -399,6 +399,40 @@ filesRouter.get("/:id/shares", ah(async (req, res) => {
 }));
 
 /* -------------------------------------------------------------------------- */
+/* PATCH /api/files/:id — rename (display name only)                           */
+/*                                                                             */
+/* The storage blob path is immutable (it's keyed by id/sha); only the human   */
+/* display name changes. Owner-scoped, non-deleted. Returns the updated row.   */
+/* -------------------------------------------------------------------------- */
+const renameSchema = z.object({ name: z.string().trim().min(1).max(512) });
+
+filesRouter.patch("/:id", ah(async (req, res) => {
+  const u = req.user!;
+  const parsed = renameSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "invalid_name" });
+  }
+
+  const [updated] = await db
+    .update(fileObjects)
+    .set({ name: parsed.data.name })
+    .where(
+      and(
+        eq(fileObjects.id, req.params.id),
+        eq(fileObjects.userId, u.id),
+        isNull(fileObjects.deletedAt),
+      ),
+    )
+    .returning({ id: fileObjects.id, name: fileObjects.name });
+
+  if (!updated) {
+    return res.status(404).json({ error: "not_found" });
+  }
+
+  res.json({ file: updated });
+}));
+
+/* -------------------------------------------------------------------------- */
 /* DELETE /api/files/:id — soft delete                                         */
 /* -------------------------------------------------------------------------- */
 filesRouter.delete("/:id", ah(async (req, res) => {

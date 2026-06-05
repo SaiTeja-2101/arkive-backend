@@ -13,6 +13,7 @@ import { startBoss, stopBoss } from "./jobs/queue.js";
 import { registerExtractWorker } from "./jobs/extract.js";
 import { registerEmbedWorker } from "./jobs/embed.js";
 import { registerCategorizeWorker } from "./jobs/categorize.js";
+import { registerPurgeTrashWorker } from "./jobs/purge-trash.js";
 
 const app = express();
 
@@ -51,6 +52,7 @@ async function main() {
   await registerExtractWorker(boss);
   await registerEmbedWorker(boss);
   await registerCategorizeWorker(boss);
+  await registerPurgeTrashWorker(boss);
 
   const server = app.listen(env.PORT, () => {
     console.log(`arkive-backend listening on http://localhost:${env.PORT}`);

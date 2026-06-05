@@ -52,6 +52,9 @@ collectionsRouter.get(
           JOIN file_objects f ON f.id = fc.file_id
           WHERE fc.collection_id = c.id AND f.deleted_at IS NULL
         ), 0)::int   AS "fileCount",
+        COALESCE((
+          SELECT count(*) FROM collections cc WHERE cc.parent_id = c.id
+        ), 0)::int   AS "subfolderCount",
         (
           SELECT max(f.created_at) FROM file_collections fc
           JOIN file_objects f ON f.id = fc.file_id
@@ -187,11 +190,12 @@ collectionsRouter.post(
     const name = parsed.data.name.trim();
     const slug = slugify(name);
 
-    // If nesting, the parent must be one of the caller's manual folders.
+    // If nesting, the parent must be one of the caller's collections (auto OR
+    // manual — a subfolder under an auto-collection is itself a manual folder).
     let parentId: string | null = null;
     if (parsed.data.parentId) {
-      const parent = await ownedManualCollection(u.id, parsed.data.parentId);
-      if (!parent || parent.kind !== "manual") {
+      const parent = await ownedCollection(u.id, parsed.data.parentId);
+      if (!parent) {
         return res.status(400).json({ error: "invalid_parent" });
       }
       parentId = parent.id;
@@ -279,8 +283,8 @@ collectionsRouter.delete(
 /* -------------------------------------------------------------------------- */
 const addFileSchema = z.object({ fileId: z.string().uuid() });
 
-/** Resolve a manual collection the caller owns, or null. */
-async function ownedManualCollection(userId: string, collectionId: string) {
+/** Resolve any collection the caller owns (auto or manual), or null. */
+async function ownedCollection(userId: string, collectionId: string) {
   const [row] = await db
     .select({ id: collections.id, kind: collections.kind })
     .from(collections)
@@ -298,11 +302,9 @@ collectionsRouter.post(
       return res.status(400).json({ error: "invalid_input" });
     }
 
-    const col = await ownedManualCollection(u.id, req.params.id);
+    // Files can be added to either kind (auto-collections are "add-only").
+    const col = await ownedCollection(u.id, req.params.id);
     if (!col) return res.status(404).json({ error: "not_found" });
-    if (col.kind !== "manual") {
-      return res.status(400).json({ error: "auto_collection_immutable" });
-    }
 
     // Confirm the file belongs to the caller before linking.
     const [file] = await db
@@ -331,11 +333,8 @@ collectionsRouter.delete(
   ah(async (req, res) => {
     const u = req.user!;
 
-    const col = await ownedManualCollection(u.id, req.params.id);
+    const col = await ownedCollection(u.id, req.params.id);
     if (!col) return res.status(404).json({ error: "not_found" });
-    if (col.kind !== "manual") {
-      return res.status(400).json({ error: "auto_collection_immutable" });
-    }
 
     await db
       .delete(fileCollections)

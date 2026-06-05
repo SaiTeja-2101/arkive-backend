@@ -8,11 +8,13 @@ export const QUEUE = {
   EXTRACT: "extract-file",
   EMBED: "embed-file",
   CATEGORIZE: "categorize-file",
+  PURGE_TRASH: "purge-trash",
 } as const;
 
 export type ExtractPayload = { fileId: string };
 export type EmbedPayload = { fileId: string };
 export type CategorizePayload = { fileId: string };
+export type PurgeTrashPayload = Record<string, never>;
 
 /* -------------------------------------------------------------------------- */
 /* Singleton — pg-boss connects on start() and maintains its own pool. We      */
@@ -67,6 +69,13 @@ export async function startBoss(): Promise<PgBoss> {
       retryLimit: 3,
       retryDelay: 30,
       retryBackoff: true,
+    });
+    // Housekeeping: hard-delete files that have sat in Trash past the retention
+    // window. Runs on a daily schedule (see registerPurgeTrashWorker).
+    await boss.createQueue(QUEUE.PURGE_TRASH, {
+      policy: "standard",
+      retryLimit: 2,
+      retryDelay: 300,
     });
 
     bossInstance = boss;
