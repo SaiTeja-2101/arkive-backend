@@ -10,7 +10,9 @@ import { withThumbUrls } from "../lib/thumb-urls.js";
 import { ah } from "../lib/asyncHandler.js";
 import { env } from "../env.js";
 import { shareUrl } from "./shares.js";
-import { getBoss, QUEUE, type ExtractPayload } from "../jobs/queue.js";
+import { getBoss, queueInTransaction, QUEUE } from "../jobs/queue.js";
+import { retryFileProcessing } from "../jobs/retry-file.js";
+import { activeEmbeddingModel } from "../lib/embedding.js";
 
 export const filesRouter = Router();
 
@@ -30,6 +32,34 @@ const uploadUrlSchema = z.object({
   sha256: z.string().regex(/^[a-f0-9]{64}$/),
 });
 
+// Supabase signed upload URLs last two hours. Retain reservations for a day
+// after the latest URL is issued so cleanup can never race a valid URL.
+const UPLOAD_RETENTION_MS = 24 * 60 * 60 * 1000;
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function storedUpload(row: Pick<typeof fileObjects.$inferSelect, "storagePath" | "size">) {
+  const { data, error } = await supabaseAdmin.storage.from(env.STORAGE_BUCKET).info(row.storagePath);
+  if (error?.status === 404 || error?.statusCode === "404") return "missing";
+  if (error || !data) throw new Error("Could not verify the uploaded object");
+
+  const size = data.size ?? data.metadata?.size;
+  return Number(size) === row.size ? "verified" : "size_mismatch";
+}
+
+async function startExtraction(tx: Transaction, fileId: string) {
+  const jobId = await getBoss().send(QUEUE.EXTRACT, { fileId }, {
+    ...queueInTransaction(tx), id: fileId,
+  });
+  if (!jobId) throw new Error("Could not queue the uploaded file");
+
+  const [file] = await tx
+    .update(fileObjects)
+    .set({ status: "extracting", uploadExpiresAt: null })
+    .where(eq(fileObjects.id, fileId))
+    .returning();
+  return file;
+}
+
 filesRouter.post("/upload-url", ah(async (req, res) => {
   const u = req.user!;
   const parsed = uploadUrlSchema.safeParse(req.body);
@@ -39,104 +69,95 @@ filesRouter.post("/upload-url", ah(async (req, res) => {
       .json({ error: "invalid_input", details: parsed.error.flatten() });
   }
   const { name, mime, size, sha256 } = parsed.data;
-
-  // Dedup: same user + same content hash + not deleted
-  const [dup] = await db
-    .select()
-    .from(fileObjects)
-    .where(
-      and(
-        eq(fileObjects.userId, u.id),
-        eq(fileObjects.sha256, sha256),
-        isNull(fileObjects.deletedAt),
-      ),
-    )
-    .limit(1);
-
-  if (dup) {
-    return res.json({ duplicate: true, file: dup });
-  }
-
   const safeName = name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 200);
-  const storagePath = `${u.id}/${randomUUID()}-${safeName}`;
 
-  const { data: signed, error: signErr } = await supabaseAdmin.storage
-    .from(env.STORAGE_BUCKET)
-    .createSignedUploadUrl(storagePath);
+  const result = await db.transaction(async (tx) => {
+    const [inserted] = await tx.insert(fileObjects)
+      .values({ userId: u.id, name, mime, size, sha256, storagePath: `${u.id}/${randomUUID()}-${safeName}` })
+      .onConflictDoNothing()
+      .returning();
 
-  if (signErr || !signed) {
-    console.error("createSignedUploadUrl failed", signErr);
-    return res.status(500).json({ error: "storage_signing_failed" });
-  }
+    const [row] = inserted ? [inserted] : await tx.select().from(fileObjects)
+      .where(and(eq(fileObjects.userId, u.id), eq(fileObjects.sha256, sha256), isNull(fileObjects.deletedAt)))
+      .limit(1)
+      .for("update");
 
-  const [row] = await db
-    .insert(fileObjects)
-    .values({
-      userId: u.id,
-      name,
-      mime,
-      size,
-      sha256,
-      storagePath,
-      status: "uploaded",
-    })
-    .returning();
+    if (!row) return { error: "upload_conflict" };
+    if (row.status !== "uploaded") return { duplicate: true, file: row };
 
-  return res.json({
-    duplicate: false,
-    file: row,
-    signedUrl: signed.signedUrl,
-    storagePath,
+    // A retry may arrive after Storage accepted the bytes but before commit.
+    if (!inserted) {
+      if (row.size !== size) return { error: "upload_conflict" };
+      const stored = await storedUpload(row);
+      if (stored === "verified") {
+        const file = await startExtraction(tx, row.id);
+        return { duplicate: true, file };
+      }
+      if (stored === "size_mismatch") {
+        const { error } = await supabaseAdmin.storage.from(env.STORAGE_BUCKET).remove([row.storagePath]);
+        if (error && error.status !== 404 && error.statusCode !== "404") {
+          throw new Error("Could not discard incomplete upload bytes");
+        }
+      }
+    }
+
+    const { data, error } = await supabaseAdmin.storage
+      .from(env.STORAGE_BUCKET).createSignedUploadUrl(row.storagePath);
+    if (error || !data) throw new Error("Could not sign the upload URL");
+
+    await tx.update(fileObjects)
+      .set({ uploadExpiresAt: new Date(Date.now() + UPLOAD_RETENTION_MS) })
+      .where(eq(fileObjects.id, row.id));
+
+    return { duplicate: false, file: row, signedUrl: data.signedUrl, storagePath: row.storagePath };
   });
+
+  if (result.error) return res.status(409).json({ error: result.error });
+  return res.json(result);
 }));
 
-/* -------------------------------------------------------------------------- */
-/* POST /api/files/commit — called after the browser PUT completes             */
-/* -------------------------------------------------------------------------- */
-const commitSchema = z.object({
-  fileId: z.string().uuid(),
-});
+const commitSchema = z.object({ fileId: z.string().uuid() });
 
 filesRouter.post("/commit", ah(async (req, res) => {
-  const u = req.user!;
   const parsed = commitSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: "invalid_input" });
+  if (!parsed.success) return res.status(400).json({ error: "invalid_input" });
+
+  const result = await db.transaction(async (tx) => {
+    const [row] = await tx.select().from(fileObjects)
+      .where(and(eq(fileObjects.id, parsed.data.fileId), eq(fileObjects.userId, req.user!.id), isNull(fileObjects.deletedAt)))
+      .limit(1)
+      .for("update");
+
+    if (!row) return { error: "not_found" };
+    if (row.status !== "uploaded") return { file: row };
+
+    const stored = await storedUpload(row);
+    if (stored !== "verified") return {
+      error: stored === "missing" ? "upload_missing" : "upload_size_mismatch",
+    };
+    return { file: await startExtraction(tx, row.id) };
+  });
+
+  if (result.error) {
+    return res.status(result.error === "not_found" ? 404 : 409).json({ error: result.error });
   }
+  return res.json(result);
+}));
 
-  const [row] = await db
-    .select()
-    .from(fileObjects)
-    .where(
-      and(
-        eq(fileObjects.id, parsed.data.fileId),
-        eq(fileObjects.userId, u.id),
-        isNull(fileObjects.deletedAt),
-      ),
-    )
-    .limit(1);
+const retrySchema = z.object({
+  stage: z.enum(["extract", "semantic"]).default("extract"),
+});
 
-  if (!row) {
-    return res.status(404).json({ error: "not_found" });
+filesRouter.post("/:id/retry", ah(async (req, res) => {
+  const id = z.string().uuid().safeParse(req.params.id);
+  const body = retrySchema.safeParse(req.body ?? {});
+  if (!id.success || !body.success) return res.status(400).json({ error: "invalid_input" });
+
+  const result = await retryFileProcessing(id.data, req.user!.id, body.data.stage);
+  if ("error" in result) {
+    return res.status(result.error === "not_found" ? 404 : 409).json({ error: result.error });
   }
-
-  const [updated] = await db
-    .update(fileObjects)
-    .set({ status: "extracting" })
-    .where(eq(fileObjects.id, row.id))
-    .returning();
-
-  // Hand off to the background worker. We don't block on this — if enqueue
-  // fails (e.g. queue not ready yet), the file stays in 'extracting' and we
-  // log; a future "retry extraction" admin action can recover.
-  try {
-    const payload: ExtractPayload = { fileId: updated.id };
-    await getBoss().send(QUEUE.EXTRACT, payload);
-  } catch (err) {
-    console.error("[commit] failed to enqueue extract job", err);
-  }
-
-  return res.json({ file: updated });
+  return res.json(result);
 }));
 
 /* -------------------------------------------------------------------------- */
@@ -155,6 +176,13 @@ const FILE_SELECT_WITH_COLLECTIONS = sql`
     f.storage_path   AS "storagePath",
     f.extracted_text AS "extractedText",
     f.status,
+    CASE
+      WHEN f.embedding_model = ${activeEmbeddingModel}
+        AND EXISTS (SELECT 1 FROM file_chunks ch WHERE ch.file_id = f.id AND ch.embedding IS NOT NULL)
+        THEN 'semantic'
+      WHEN NULLIF(BTRIM(f.extracted_text), '') IS NOT NULL THEN 'keyword'
+      ELSE 'filename'
+    END AS "searchIndex",
     f.created_at     AS "createdAt",
     f.deleted_at     AS "deletedAt",
     f.last_opened_at AS "lastOpenedAt",
@@ -258,7 +286,58 @@ filesRouter.get("/:id", ah(async (req, res) => {
   if (!file) {
     return res.status(404).json({ error: "not_found" });
   }
+  // The queue can exhaust retries when a worker is repeatedly killed before it
+  // can update the file. Report that outcome without changing state on a GET.
+  if (file.status === "extracting") {
+    const [job] = await getBoss().findJobs(QUEUE.EXTRACT, { id: String(file.id) });
+    if (job?.state === "failed" || job?.state === "cancelled") file.status = "failed";
+  }
   res.json({ file });
+}));
+
+// Read a small status payload while the dashboard waits for categorization.
+filesRouter.get("/:id/auto-collection", ah(async (req, res) => {
+  const fileId = z.string().uuid().safeParse(req.params.id);
+  if (!fileId.success) return res.status(400).json({ error: "invalid_input" });
+  const id = fileId.data;
+  const userId = req.user!.id;
+
+  async function readAssignment() {
+    const [row] = await db.execute(sql`
+      SELECT category.id, category.name
+      FROM file_objects f
+      LEFT JOIN LATERAL (
+        SELECT c.id, c.name
+        FROM file_collections fc JOIN collections c ON c.id = fc.collection_id
+        WHERE fc.file_id = f.id AND c.user_id = f.user_id AND c.kind = 'auto'
+        ORDER BY c.id
+        LIMIT 1
+      ) category ON true
+      WHERE f.id = ${id} AND f.user_id = ${userId} AND f.deleted_at IS NULL
+    `) as unknown as { id: string | null; name: string | null }[];
+    return row;
+  }
+
+  let assignment = await readAssignment();
+  if (!assignment) return res.status(404).json({ error: "not_found" });
+  if (assignment.id && assignment.name !== null) {
+    return res.json({ status: "assigned", collection: assignment });
+  }
+
+  const [job] = await getBoss().findJobs(QUEUE.CATEGORIZE, { id });
+  if (job?.state === "created" || job?.state === "active" || job?.state === "retry") {
+    return res.json({ status: "pending" });
+  }
+
+  // A job can commit its collection link between the first read and the queue lookup.
+  if (job?.state === "completed") {
+    assignment = await readAssignment();
+    if (!assignment) return res.status(404).json({ error: "not_found" });
+    if (assignment.id && assignment.name !== null) {
+      return res.json({ status: "assigned", collection: assignment });
+    }
+  }
+  return res.json({ status: "unavailable" });
 }));
 
 /* -------------------------------------------------------------------------- */

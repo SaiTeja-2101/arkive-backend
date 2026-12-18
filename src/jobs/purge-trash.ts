@@ -1,5 +1,5 @@
 import type { PgBoss } from "pg-boss";
-import { and, inArray, isNotNull, lt } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, lt } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { fileObjects } from "../db/schema.js";
 import { supabaseAdmin } from "../lib/supabase-admin.js";
@@ -11,6 +11,31 @@ import { QUEUE, type PurgeTrashPayload } from "./queue.js";
 /* -------------------------------------------------------------------------- */
 const RETENTION_DAYS = 30;
 const PURGE_CRON = "0 3 * * *"; // daily at 03:00 UTC
+
+async function purgeAbandonedUploads() {
+  const expired = and(
+    eq(fileObjects.status, "uploaded"),
+    lt(fileObjects.uploadExpiresAt, new Date()),
+  );
+  const rows = await db.select({ id: fileObjects.id })
+    .from(fileObjects).where(expired).limit(100);
+
+  for (const { id } of rows) {
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select({ storagePath: fileObjects.storagePath })
+        .from(fileObjects).where(and(expired, eq(fileObjects.id, id)))
+        .for("update", { skipLocked: true });
+      if (!row) return;
+
+      const { error } = await supabaseAdmin.storage.from(env.STORAGE_BUCKET).remove([row.storagePath]);
+      if (error && error.status !== 404 && error.statusCode !== "404") {
+        console.warn("[purge-uploads] Storage removal failed", id, error.name);
+        return;
+      }
+      await tx.delete(fileObjects).where(eq(fileObjects.id, id));
+    });
+  }
+}
 
 /**
  * Find every file that has sat in Trash past the retention window, remove its
@@ -57,6 +82,7 @@ export async function purgeExpiredTrash(): Promise<void> {
 /* -------------------------------------------------------------------------- */
 export async function registerPurgeTrashWorker(boss: PgBoss): Promise<void> {
   await boss.work<PurgeTrashPayload>(QUEUE.PURGE_TRASH, async () => {
+    await purgeAbandonedUploads();
     await purgeExpiredTrash();
   });
 

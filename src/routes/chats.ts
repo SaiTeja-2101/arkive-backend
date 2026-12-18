@@ -13,6 +13,7 @@ import {
   buildContextMessage,
 } from "../lib/rag.js";
 import { generateTitle } from "../lib/title-gen.js";
+import { GeminiBillingError } from "../lib/gemini-availability.js";
 
 export const chatsRouter = Router();
 chatsRouter.use(ah(requireAuth));
@@ -289,11 +290,11 @@ chatsRouter.post(
               .where(eq(chats.id, chatId)),
           )
           .catch((err) => {
-            console.error("[chats] title gen failed:", err);
+            if (!(err instanceof GeminiBillingError)) console.error("[chats] title gen failed:", err);
           });
       }
     } catch (err) {
-      console.error("[chats] message failed:", err);
+      if (!(err instanceof GeminiBillingError)) console.error("[chats] message failed:", err);
       try {
         writeEvent(res, {
           type: "error",

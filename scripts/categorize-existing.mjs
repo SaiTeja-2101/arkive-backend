@@ -34,8 +34,6 @@ try {
         FROM file_objects f
         WHERE f.status = 'ready'
           AND f.deleted_at IS NULL
-          AND f.extracted_text IS NOT NULL
-          AND length(f.extracted_text) > 0
       `
     : await sql`
         SELECT f.id, f.name
@@ -49,8 +47,6 @@ try {
         ) ac ON ac.file_id = f.id
         WHERE f.status = 'ready'
           AND f.deleted_at IS NULL
-          AND f.extracted_text IS NOT NULL
-          AND length(f.extracted_text) > 0
           AND ac.file_id IS NULL
       `;
 

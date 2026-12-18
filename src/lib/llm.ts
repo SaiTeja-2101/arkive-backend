@@ -1,4 +1,5 @@
 import { env } from "../env.js";
+import { checkGeminiBilling, requireGeminiKey } from "./gemini-availability.js";
 
 /* -------------------------------------------------------------------------- */
 /* Gemini 2.5 Flash — chat generation with streaming                           */
@@ -47,12 +48,14 @@ export async function* streamChat({
   temperature = 0.3,
   maxOutputTokens = 800,
 }: StreamChatOptions): AsyncGenerator<string, void, unknown> {
+  const key = requireGeminiKey();
+
   const res = await fetch(
     `${BASE_URL}/${MODEL}:streamGenerateContent?alt=sse`,
     {
       method: "POST",
       headers: {
-        "x-goog-api-key": env.GEMINI_API_KEY,
+        "x-goog-api-key": key,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -77,6 +80,7 @@ export async function* streamChat({
     },
   );
 
+  checkGeminiBilling(res);
   if (!res.ok || !res.body) {
     const errBody = await res.text().catch(() => "");
     throw new Error(`[gemini] streamGenerateContent ${res.status} ${errBody}`);

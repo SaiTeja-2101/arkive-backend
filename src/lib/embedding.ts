@@ -1,4 +1,9 @@
+import { z } from "zod";
+import { canUseGemini, checkGeminiBilling, requireGeminiKey } from "./gemini-availability.js";
 import { env } from "../env.js";
+import {
+  runWorkersAI, WORKERS_EMBEDDING_MODEL, workersAIConfigured, workersAIQuotaAvailable,
+} from "./workers-ai.js";
 
 /* -------------------------------------------------------------------------- */
 /* Gemini gemini-embedding-001                                                 */
@@ -15,9 +20,23 @@ import { env } from "../env.js";
 /* Asymmetric task types let Gemini optimise both sides for cosine similarity. */
 /* -------------------------------------------------------------------------- */
 
-const MODEL = "models/gemini-embedding-001";
+const GEMINI_EMBEDDING_MODEL = "gemini-embedding-001";
+const MODEL = `models/${GEMINI_EMBEDDING_MODEL}`;
+export const activeEmbeddingModel = workersAIConfigured ? WORKERS_EMBEDDING_MODEL : GEMINI_EMBEDDING_MODEL;
+export const embeddingsConfigured = workersAIConfigured || Boolean(env.GEMINI_API_KEY);
+
+export function canUseEmbeddings(): boolean {
+  return workersAIConfigured ? workersAIQuotaAvailable() : canUseGemini();
+}
 const EMBED_DIM = 768;
 const BATCH_LIMIT = 100;
+const WORKERS_BATCH_LIMIT = 32;
+const workersEmbeddingResponse = z.object({
+  data: z.array(z.object({
+    embedding: z.array(z.number().finite()).length(EMBED_DIM),
+    index: z.number().int().nonnegative(),
+  })),
+});
 const BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
 type EmbedResponse = {
@@ -26,33 +45,46 @@ type EmbedResponse = {
   error?: { code: number; message: string; status?: string };
 };
 
+export class GeminiEmbeddingHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`[gemini] embedding request failed (${status})`);
+    this.name = "GeminiEmbeddingHttpError";
+  }
+}
+
 async function callGemini(
   path: string,
   body: unknown,
-  attempt = 1,
+  signal: AbortSignal,
+  retries: number,
 ): Promise<EmbedResponse> {
+  const key = requireGeminiKey();
+
   const res = await fetch(`${BASE_URL}/${path}`, {
     method: "POST",
+    signal,
     headers: {
-      "x-goog-api-key": env.GEMINI_API_KEY,
+      "x-goog-api-key": key,
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
   });
 
+  checkGeminiBilling(res);
+
   // Retry on 429 (rate limit) and 5xx (transient server errors).
-  if ((res.status === 429 || res.status >= 500) && attempt <= 3) {
-    const backoff = 400 * 2 ** (attempt - 1);
-    await new Promise((r) => setTimeout(r, backoff));
-    return callGemini(path, body, attempt + 1);
+  if (!res.ok) {
+    await res.body?.cancel();
+    if ((res.status === 429 || res.status >= 500) && retries > 0) {
+      const backoff = 400 * 2 ** (3 - retries);
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+      return callGemini(path, body, signal, retries - 1);
+    }
+    throw new GeminiEmbeddingHttpError(res.status);
   }
 
   const json = (await res.json()) as EmbedResponse;
-  if (!res.ok || json.error) {
-    throw new Error(
-      `[gemini] ${res.status} ${json.error?.message ?? res.statusText}`,
-    );
-  }
+  if (json.error) throw new Error("[gemini] embedding response reported an error");
   return json;
 }
 
@@ -62,14 +94,41 @@ function assertDim(vec: number[]): number[] {
       `[gemini] embedding dimension mismatch: expected ${EMBED_DIM}, got ${vec.length}`,
     );
   }
+  if (!vec.every(Number.isFinite)) {
+    throw new Error("[gemini] embedding contains invalid values");
+  }
   return vec;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Embed many documents (for storage). Splits into batches of 100.             */
+/* Embed documents in bounded batches for storage.                            */
 /* -------------------------------------------------------------------------- */
+async function embedWithWorkers(input: string[], timeoutMs: number): Promise<number[][]> {
+  const result = await runWorkersAI(WORKERS_EMBEDDING_MODEL, {
+    input,
+    dimensions: EMBED_DIM,
+  }, AbortSignal.timeout(timeoutMs));
+  const parsed = workersEmbeddingResponse.safeParse(result);
+  if (!parsed.success || parsed.data.data.length !== input.length) {
+    throw new Error("[workers-ai] invalid embedding response");
+  }
+  const rows = parsed.data.data.sort((a, b) => a.index - b.index);
+  if (!rows.every((row, index) => row.index === index)) {
+    throw new Error("[workers-ai] unexpected embedding indexes");
+  }
+  return rows.map((row) => row.embedding);
+}
+
 export async function embedDocuments(texts: string[]): Promise<number[][]> {
-  if (texts.length === 0) return [];
+  if (workersAIConfigured) {
+    const output: number[][] = [];
+    for (let start = 0; start < texts.length; start += WORKERS_BATCH_LIMIT) {
+      const inputs = texts.slice(start, start + WORKERS_BATCH_LIMIT)
+        .map((text) => `title: none | text: ${text}`);
+      output.push(...await embedWithWorkers(inputs, 20_000));
+    }
+    return output;
+  }
 
   const out: number[][] = [];
   for (let i = 0; i < texts.length; i += BATCH_LIMIT) {
@@ -81,7 +140,7 @@ export async function embedDocuments(texts: string[]): Promise<number[][]> {
         taskType: "RETRIEVAL_DOCUMENT",
         outputDimensionality: EMBED_DIM,
       })),
-    });
+    }, AbortSignal.timeout(20_000), 3);
     const vectors = json.embeddings ?? [];
     if (vectors.length !== slice.length) {
       throw new Error(
@@ -97,12 +156,16 @@ export async function embedDocuments(texts: string[]): Promise<number[][]> {
 /* Embed a single user query. RETRIEVAL_QUERY task type for asymmetric search. */
 /* -------------------------------------------------------------------------- */
 export async function embedQuery(text: string): Promise<number[]> {
+  if (workersAIConfigured) {
+    const [vector] = await embedWithWorkers([`task: search result | query: ${text}`], 2500);
+    return vector;
+  }
   const json = await callGemini(`${MODEL}:embedContent`, {
     model: MODEL,
     content: { parts: [{ text }] },
     taskType: "RETRIEVAL_QUERY",
     outputDimensionality: EMBED_DIM,
-  });
+  }, AbortSignal.timeout(2500), 0);
   if (!json.embedding) {
     throw new Error("[gemini] no embedding in response");
   }

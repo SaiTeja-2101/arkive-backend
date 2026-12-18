@@ -1,10 +1,13 @@
 import { Router } from "express";
 import { sql } from "drizzle-orm";
+import postgres from "postgres";
 import { z } from "zod";
 import { db } from "../db/client.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { ah } from "../lib/asyncHandler.js";
-import { embedQuery, toPgVector } from "../lib/embedding.js";
+import { activeEmbeddingModel, canUseEmbeddings, embedQuery, GeminiEmbeddingHttpError, toPgVector } from "../lib/embedding.js";
+import { GeminiBillingError } from "../lib/gemini-availability.js";
+import { WorkersAIError } from "../lib/workers-ai.js";
 
 export const searchRouter = Router();
 searchRouter.use(ah(requireAuth));
@@ -25,10 +28,42 @@ searchRouter.use(ah(requireAuth));
 /* didn't fire (semantic-only match), fall back to the top vector chunk        */
 /* content trimmed to a short preview.                                         */
 /* -------------------------------------------------------------------------- */
+const SEARCH_TYPES = ["pdf", "document", "spreadsheet", "presentation", "image", "audio", "video", "other"] as const;
+
 const searchSchema = z.object({
-  q: z.string().min(1).max(256),
+  q: z.string().trim().min(1).max(256),
+  type: z.enum(SEARCH_TYPES).optional(),
+  collection: z.string().uuid().optional(),
   limit: z.coerce.number().int().min(1).max(50).default(20),
 });
+
+// Both search branches use the same file alias and classification. Filename
+// extensions handle uploads with generic or missing browser MIME information.
+const mime = sql`lower(trim(split_part(f.mime, ';', 1)))`;
+const extension = sql`lower(substring(f.name from '[.][^.]+$'))`;
+const fileType = sql`
+  CASE
+    WHEN ${mime} = 'application/pdf' THEN 'pdf'
+    WHEN ${mime} LIKE 'image/%' THEN 'image'
+    WHEN ${mime} LIKE 'audio/%' THEN 'audio'
+    WHEN ${mime} LIKE 'video/%' THEN 'video'
+    WHEN ${mime} IN ('text/csv', 'text/tab-separated-values', 'application/vnd.ms-excel', 'application/vnd.oasis.opendocument.spreadsheet')
+      OR ${mime} LIKE '%spreadsheetml%' OR ${mime} LIKE 'application/vnd.ms-excel.%' THEN 'spreadsheet'
+    WHEN ${mime} IN ('application/vnd.ms-powerpoint', 'application/vnd.oasis.opendocument.presentation')
+      OR ${mime} LIKE '%presentationml%' OR ${mime} LIKE 'application/vnd.ms-powerpoint.%' THEN 'presentation'
+    WHEN ${mime} IN ('application/msword', 'application/rtf', 'application/vnd.oasis.opendocument.text')
+      OR ${mime} LIKE '%wordprocessingml%' OR ${mime} LIKE 'application/vnd.ms-word.%' THEN 'document'
+    WHEN ${extension} = '.pdf' THEN 'pdf'
+    WHEN ${extension} IN ('.csv', '.tsv', '.xls', '.xlsx', '.xlsm', '.xlsb', '.ods') THEN 'spreadsheet'
+    WHEN ${extension} IN ('.ppt', '.pptx', '.pptm', '.odp', '.key') THEN 'presentation'
+    WHEN ${extension} IN ('.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp', '.ico', '.svg', '.apng', '.tif', '.tiff', '.heic', '.heif') THEN 'image'
+    WHEN ${extension} IN ('.mp3', '.m4a', '.aac', '.wav', '.flac', '.ogg', '.oga', '.opus', '.aiff', '.aif', '.wma') THEN 'audio'
+    WHEN ${extension} IN ('.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi', '.mpg', '.mpeg', '.ogv', '.wmv', '.3gp') THEN 'video'
+    WHEN ${mime} LIKE 'text/%' OR ${extension} IN ('.doc', '.docx', '.docm', '.odt', '.rtf', '.txt', '.text', '.md', '.markdown', '.mdx', '.pages')
+      THEN 'document'
+    ELSE 'other'
+  END
+`;
 
 export type SearchResult = {
   id: string;
@@ -48,6 +83,8 @@ const HEADLINE_OPTS =
 
 const RRF_K = 60;
 const CANDIDATES_PER_SIDE = 50;
+// Calibrated against matching paraphrases and unrelated queries on EmbeddingGemma 2.
+const MIN_SEMANTIC_SIMILARITY = 0.66;
 
 type FtsRow = {
   id: string;
@@ -79,7 +116,15 @@ searchRouter.get(
         .status(400)
         .json({ error: "invalid_input", details: parsed.error.flatten() });
     }
-    const { q, limit } = parsed.data;
+    const { q, limit, type, collection } = parsed.data;
+    const typeFilter = type ? sql`AND (${fileType}) = ${type}` : sql.empty();
+    const collectionFilter = collection ? sql`
+      AND EXISTS (
+        SELECT 1 FROM file_collections fc
+        JOIN collections selected ON selected.id = fc.collection_id
+        WHERE fc.file_id = f.id AND selected.id = ${collection} AND selected.user_id = ${u.id}
+      )
+    ` : sql.empty();
 
     // Fire FTS and the query embedding in parallel. Vector search waits for
     // the embedding to come back, so embedding is the critical path.
@@ -92,21 +137,27 @@ searchRouter.get(
           websearch_to_tsquery('english', ${q}),
           ${HEADLINE_OPTS}
         ) AS snippet
-      FROM file_objects
+      FROM file_objects f
       WHERE
-        user_id = ${u.id}
-        AND deleted_at IS NULL
-        AND tsv @@ websearch_to_tsquery('english', ${q})
-      ORDER BY ts_rank_cd(tsv, websearch_to_tsquery('english', ${q})) DESC,
-               created_at DESC
+        f.user_id = ${u.id}
+        AND f.deleted_at IS NULL
+        AND f.status <> 'uploaded'
+        AND f.tsv @@ websearch_to_tsquery('english', ${q})
+        ${typeFilter}
+        ${collectionFilter}
+      ORDER BY ts_rank_cd(f.tsv, websearch_to_tsquery('english', ${q})) DESC,
+               f.created_at DESC, f.id
       LIMIT ${CANDIDATES_PER_SIDE}
-    `) as unknown as Promise<FtsRow[]>;
+    `).then((rows) => rows as unknown as FtsRow[]);
 
-    let vecPromise: Promise<VecRow[]> = Promise.resolve([]);
-    try {
-      const queryEmbedding = await embedQuery(q);
-      const vecLiteral = toPgVector(queryEmbedding);
-      vecPromise = db.execute(sql`
+    const vecPromise = (async (): Promise<VecRow[]> => {
+      if (!canUseEmbeddings()) return [];
+      let stage: "query_embedding" | "vector_lookup" = "query_embedding";
+      try {
+        const queryEmbedding = await embedQuery(q);
+        const vecLiteral = toPgVector(queryEmbedding);
+        stage = "vector_lookup";
+        const rows = await db.execute(sql`
         SELECT id, name, mime, size, status, created_at, top_chunk
         FROM (
           SELECT DISTINCT ON (c.file_id)
@@ -117,15 +168,28 @@ searchRouter.get(
           FROM file_chunks c
           JOIN file_objects f ON f.id = c.file_id
           WHERE f.user_id = ${u.id} AND f.deleted_at IS NULL
+            AND f.embedding_model = ${activeEmbeddingModel}
+            AND c.embedding IS NOT NULL
+            ${typeFilter}
+            ${collectionFilter}
           ORDER BY c.file_id, c.embedding <=> ${vecLiteral}::vector
         ) per_file
-        ORDER BY distance
+        WHERE distance <= ${1 - MIN_SEMANTIC_SIMILARITY}
+        ORDER BY distance, id
         LIMIT ${CANDIDATES_PER_SIDE}
-      `) as unknown as Promise<VecRow[]>;
-    } catch (err) {
-      // Gemini hiccup → degrade gracefully to FTS-only.
-      console.warn("[search] query embedding failed, FTS-only:", err);
-    }
+        `);
+        return rows as unknown as VecRow[];
+      } catch (err) {
+        if (err instanceof GeminiBillingError || (err instanceof WorkersAIError && err.code === 3036)) return [];
+        console.warn("[search] semantic search unavailable", {
+          stage,
+          error: err instanceof Error ? err.name : "unknown",
+          httpStatus: err instanceof GeminiEmbeddingHttpError || err instanceof WorkersAIError ? err.status : undefined,
+          sqlState: err instanceof postgres.PostgresError ? err.code : undefined,
+        });
+        return [];
+      }
+    })();
 
     const [ftsRows, vecRows] = await Promise.all([ftsPromise, vecPromise]);
 

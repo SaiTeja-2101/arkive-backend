@@ -22,6 +22,55 @@
       "when": 1779200000000,
       "tag": "0002_vector_index",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1779300000000,
+      "tag": "0003_chat_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1779400000000,
+      "tag": "0004_dedup_suggestions",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1779500000000,
+      "tag": "0005_last_opened",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1779600000000,
+      "tag": "0006_share_links",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1779700000000,
+      "tag": "0007_folders",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1797379200000,
+      "tag": "0008_upload_reservation",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797552000000,
+      "tag": "0009_embedding_model",
+      "breakpoints": true
     }
   ]
 }

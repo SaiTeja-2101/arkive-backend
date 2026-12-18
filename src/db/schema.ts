@@ -80,10 +80,12 @@ export const fileObjects = pgTable(
     // never produce chunks (images, failed extraction). Indexed via HNSW in
     // drizzle/0004_dedup_suggestions.sql for near-duplicate search.
     embedding: vector("embedding", { dimensions: 768 }),
+    embeddingModel: text("embedding_model").notNull().default("gemini-embedding-001"),
     status: fileStatus("status").default("uploaded").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),
+    uploadExpiresAt: timestamp("upload_expires_at", { withTimezone: true }),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
     // Set to NOW() whenever the file is opened in the viewer (via
     // POST /api/files/:id/open). Distinct from created_at (upload time); the

@@ -2,6 +2,8 @@ import "dotenv/config";
 import { z } from "zod";
 import ffmpegStatic from "ffmpeg-static";
 
+const optionalApiKey = z.string().trim().transform((value) => value || undefined).optional();
+
 const schema = z.object({
   PORT: z.coerce.number().default(4000),
   CORS_ORIGIN: z.string().default("http://localhost:3000"),
@@ -11,7 +13,11 @@ const schema = z.object({
   SUPABASE_URL: z.string().url(),
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),
   DATABASE_URL: z.string().min(1),
-  GEMINI_API_KEY: z.string().min(1),
+  WORKER_API_TOKEN: optionalApiKey,
+  ACCOUNT_ID: optionalApiKey.refine((value) => !value || /^[a-f0-9]{32}$/i.test(value), {
+    message: "Expected a 32-character Cloudflare Account ID",
+  }),
+  GEMINI_API_KEY: optionalApiKey,
   // Text model for categorisation, titles, and chat/RAG. gemini-2.5-flash has
   // a tiny free-tier *daily* cap (20 req/day); flash-lite's free daily limit
   // is far higher, so it's the sensible default for a free-tier project.
@@ -28,10 +34,8 @@ const schema = z.object({
   // Raise this if you see 429s; lower it (or set to 0) on a paid plan.
   GEMINI_GENERATE_MIN_INTERVAL_MS: z.coerce.number().min(0).default(12500),
   // --- Media transcription (Phase 11) ---
-  // OpenRouter key for Voxtral speech-to-text. Optional: when absent, audio/video
-  // uploads still succeed but produce no transcript (and so aren't searchable).
-  // transcribe() throws a clear error if a media file is processed without it.
-  OPENROUTER_API_KEY: z.string().min(1).optional(),
+  // Legacy transcription provider when Workers AI is unconfigured.
+  OPENROUTER_API_KEY: optionalApiKey,
   // OpenRouter model slug for transcription. Voxtral Small 24B is the audio
   // model OpenRouter carries (Mini isn't listed there). Override from
   // openrouter.ai/models if you want a different audio-capable model.
@@ -44,6 +48,9 @@ const schema = z.object({
   // to PATH if ffmpeg-static is somehow unavailable. Override to a system path if
   // you prefer your own build.
   FFMPEG_PATH: z.string().min(1).default(ffmpegStatic ?? "ffmpeg"),
+}).refine((config) => Boolean(config.WORKER_API_TOKEN) === Boolean(config.ACCOUNT_ID), {
+  path: ["WORKER_API_TOKEN"],
+  message: "Set WORKER_API_TOKEN and ACCOUNT_ID together for Workers AI",
 });
 
 const parsed = schema.safeParse(process.env);

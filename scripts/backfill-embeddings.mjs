@@ -1,10 +1,16 @@
-// One-shot script: enqueue an embed job for every ready file that doesn't have
-// any chunks yet. Run with `node scripts/backfill-embeddings.mjs` once after
-// upgrading to Phase 4. Safe to re-run — idempotent.
+// Enqueue ready files with missing vectors. Pass --model=<id> to include
+// vectors written by a different model, and --limit=<n> to bound the batch.
 
 import postgres from "postgres";
 import { PgBoss } from "pg-boss";
 import "dotenv/config";
+
+const model = process.argv.find((arg) => arg.startsWith("--model="))?.slice(8) || null;
+const limitArg = process.argv.find((arg) => arg.startsWith("--limit="));
+const limit = limitArg ? Number(limitArg.slice(8)) : null;
+if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1)) {
+  throw new Error("--limit must be a positive integer");
+}
 
 const url = process.env.DATABASE_URL;
 if (!url) {
@@ -21,20 +27,25 @@ try {
   const rows = await sql`
     SELECT f.id, f.name
     FROM file_objects f
-    LEFT JOIN file_chunks c ON c.file_id = f.id
     WHERE f.status = 'ready'
       AND f.deleted_at IS NULL
       AND f.extracted_text IS NOT NULL
       AND length(f.extracted_text) > 0
-      AND c.id IS NULL
-    GROUP BY f.id, f.name
+      AND (
+        NOT EXISTS (SELECT 1 FROM file_chunks c WHERE c.file_id = f.id AND c.embedding IS NOT NULL)
+        OR (${model}::text IS NOT NULL AND f.embedding_model <> ${model})
+      )
+    ORDER BY f.created_at, f.id
+    LIMIT ${limit}
   `;
 
   if (rows.length === 0) {
-    console.log("Nothing to backfill — every ready file already has chunks.");
+    console.log("No ready files need vectors for this backfill.");
   } else {
     console.log(`Enqueuing embed jobs for ${rows.length} file(s):`);
     for (const row of rows) {
+      const jobs = await boss.findJobs("embed-file", { data: { fileId: row.id } });
+      if (jobs.some(({ state }) => state === "active" || state === "created" || state === "retry")) continue;
       await boss.send("embed-file", { fileId: row.id });
       console.log(`  · ${row.name} (${row.id})`);
     }

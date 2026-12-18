@@ -1,4 +1,5 @@
 import { env } from "../env.js";
+import { checkGeminiBilling, requireGeminiKey } from "./gemini-availability.js";
 
 /* -------------------------------------------------------------------------- */
 /* Tiny non-streaming Gemini call.                                             */
@@ -115,17 +116,21 @@ async function runGenerate(model: string, requestBody: string): Promise<string> 
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    requireGeminiKey();
     await reserveSlot();
+    const key = requireGeminiKey();
 
     const res = await fetch(`${BASE_URL}/${model}:generateContent`, {
       method: "POST",
+      signal: AbortSignal.timeout(25_000),
       headers: {
-        "x-goog-api-key": env.GEMINI_API_KEY,
+        "x-goog-api-key": key,
         "Content-Type": "application/json",
       },
       body: requestBody,
     });
 
+    checkGeminiBilling(res);
     if (res.ok) {
       const body = (await res.json()) as {
         candidates?: Array<{
@@ -139,7 +144,7 @@ async function runGenerate(model: string, requestBody: string): Promise<string> 
 
     // 429: respect the server's retryDelay, push the whole queue out, retry.
     if (res.status === 429 && attempt < MAX_ATTEMPTS) {
-      const retryMs = parseRetryDelayMs(text) ?? 30_000;
+      const retryMs = Math.min(parseRetryDelayMs(text) ?? 30_000, 60_000);
       nextSlotAt = Math.max(nextSlotAt, Date.now() + retryMs);
       lastError = new Error(`[gemini] generateContent 429 (attempt ${attempt})`);
       await sleep(retryMs + 500);

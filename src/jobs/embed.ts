@@ -3,16 +3,17 @@ import { eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { fileChunks, fileObjects, suggestions } from "../db/schema.js";
 import { chunkText, approximateTokens } from "../lib/chunk.js";
-import { embedDocuments } from "../lib/embedding.js";
+import { activeEmbeddingModel, embedDocuments, embeddingsConfigured } from "../lib/embedding.js";
+import { GeminiBillingError } from "../lib/gemini-availability.js";
 import { env } from "../env.js";
 import { QUEUE, type EmbedPayload } from "./queue.js";
 
 /* -------------------------------------------------------------------------- */
 /* Embed a single file end-to-end.                                             */
-/* Idempotent: deletes existing chunks for this file before re-inserting,      */
-/* so retries and manual re-runs don't double-insert.                          */
+/* Build the replacement first. A failed provider call keeps the old index.   */
 /* -------------------------------------------------------------------------- */
 export async function processEmbed(fileId: string): Promise<void> {
+  if (!embeddingsConfigured) return;
   const [row] = await db
     .select()
     .from(fileObjects)
@@ -38,23 +39,34 @@ export async function processEmbed(fileId: string): Promise<void> {
     return;
   }
 
-  // Wipe prior chunks so the worker is safe to re-run (manual backfill, retry).
-  await db.delete(fileChunks).where(eq(fileChunks.fileId, fileId));
-
-  // Gemini batches up to 100; embedDocuments handles internal chunking.
   const vectors = await embedDocuments(chunks);
 
-  // pgvector accepts a JSON-array-ish string cast to vector. Drizzle's `vector`
-  // type accepts number[] directly when passed through values().
-  await db.insert(fileChunks).values(
-    chunks.map((content, i) => ({
-      fileId: row.id,
-      chunkIndex: i,
-      content,
-      embedding: vectors[i],
-      tokens: approximateTokens(content),
-    })),
-  );
+  const replaced = await db.transaction(async (tx) => {
+    const [current] = await tx.select({
+      deletedAt: fileObjects.deletedAt,
+      extractedText: fileObjects.extractedText,
+    }).from(fileObjects).where(eq(fileObjects.id, fileId)).for("update");
+    if (!current || current.deletedAt || current.extractedText !== row.extractedText) return false;
+
+    await tx.delete(fileChunks).where(eq(fileChunks.fileId, fileId));
+    // Keep each insert comfortably below Postgres' parameter limit.
+    for (let start = 0; start < chunks.length; start += 500) {
+      await tx.insert(fileChunks).values(chunks.slice(start, start + 500).map((content, i) => ({
+        fileId,
+        chunkIndex: start + i,
+        content,
+        embedding: vectors[start + i],
+        tokens: approximateTokens(content),
+      })));
+    }
+    await tx.execute(sql`
+      UPDATE file_objects SET embedding_model = ${activeEmbeddingModel}, embedding = (
+        SELECT AVG(embedding) FROM file_chunks WHERE file_id = ${fileId}
+      ) WHERE id = ${fileId}
+    `);
+    return true;
+  });
+  if (!replaced) return;
 
   console.log(
     `[embed] indexed ${fileId} · ${row.name} · ${chunks.length} chunks`,
@@ -64,7 +76,7 @@ export async function processEmbed(fileId: string): Promise<void> {
   // Skipped on very short content (the centroid is unreliable below ~100 chars).
   if ((row.extractedText?.length ?? 0) >= 100) {
     try {
-      await updateCentroidAndFindDuplicates(row.id, row.userId);
+      await findDuplicates(row.id, row.userId);
     } catch (err) {
       // Don't fail the embed job over dedup — chunks are the higher-value
       // artefact. Log and move on; a future backfill --force can retry.
@@ -76,23 +88,18 @@ export async function processEmbed(fileId: string): Promise<void> {
 /* -------------------------------------------------------------------------- */
 /* Centroid + find-similar inline step (Phase 7).                              */
 /*                                                                             */
-/*   1. UPDATE file_objects.embedding = AVG(file_chunks.embedding)             */
+/*   1. Read the centroid saved with the chunks.                               */
 /*   2. SELECT files with cosine similarity >= DEDUP_SIMILARITY_THRESHOLD      */
 /*   3. INSERT one "duplicate" suggestion per match, canonical pair sort,      */
 /*      de-dup guarded against any (active|dismissed) prior suggestion.        */
 /* -------------------------------------------------------------------------- */
-async function updateCentroidAndFindDuplicates(
+async function findDuplicates(
   fileId: string,
   userId: string,
 ): Promise<void> {
-  // 1. Centroid via pgvector's vector AVG aggregate.
   const centroidRows = (await db.execute(sql`
-    UPDATE file_objects f
-    SET embedding = (
-      SELECT AVG(embedding) FROM file_chunks WHERE file_id = f.id
-    )
-    WHERE f.id = ${fileId}
-    RETURNING embedding::text AS embedding
+    SELECT embedding::text AS embedding FROM file_objects
+    WHERE id = ${fileId} AND deleted_at IS NULL AND embedding_model = ${activeEmbeddingModel}
   `)) as unknown as Array<{ embedding: string | null }>;
 
   const centroidLiteral = centroidRows[0]?.embedding;
@@ -109,6 +116,7 @@ async function updateCentroidAndFindDuplicates(
     WHERE user_id = ${userId}
       AND id <> ${fileId}
       AND deleted_at IS NULL
+      AND embedding_model = ${activeEmbeddingModel}
       AND embedding IS NOT NULL
       AND 1 - (embedding <=> ${centroidLiteral}::vector) >= ${threshold}
     ORDER BY similarity DESC
@@ -156,6 +164,7 @@ export async function registerEmbedWorker(boss: PgBoss): Promise<void> {
       try {
         await processEmbed(fileId);
       } catch (err) {
+        if (err instanceof GeminiBillingError) continue;
         console.error(`[embed] job ${job.id} failed for ${fileId}`, err);
         throw err; // let pg-boss retry per queue policy
       }

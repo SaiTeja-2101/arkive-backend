@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { embedQuery, toPgVector } from "./embedding.js";
+import { activeEmbeddingModel, embedQuery, toPgVector } from "./embedding.js";
 import type { SourceRef } from "../db/schema.js";
 
 /* -------------------------------------------------------------------------- */
@@ -64,6 +64,8 @@ export async function retrieveChunks(
     JOIN file_objects f ON f.id = c.file_id
     WHERE f.user_id = ${userId}
       AND f.deleted_at IS NULL
+      AND f.embedding_model = ${activeEmbeddingModel}
+      AND c.embedding IS NOT NULL
     ORDER BY c.embedding <=> ${vecLiteral}::vector
     LIMIT ${topK}
   `)) as unknown as ChunkHit[];

@@ -36,10 +36,10 @@ A request to upload a file is quick. The slow, interesting work happens afterwar
 **The upload pipeline.** A file moves through a few states as it is processed:
 
 1. The client asks for a signed upload URL (`POST /api/files/upload-url`). A row is created with status `uploaded`, and a per-user unique index on the content hash catches re-uploads of the same file.
-2. The client uploads the bytes straight to Supabase Storage, then calls `POST /api/files/commit`. The status flips to `extracting` and an extract job is queued.
-3. The extract worker downloads the file, pulls out its text based on the file type, saves it, and marks the file `ready`. It then queues embedding and categorization.
-4. The embed worker splits the text into chunks, embeds them with Gemini (768 dimensions), and stores them in pgvector. It also computes a single average embedding per file, which is what duplicate detection compares against.
-5. The categorize worker asks Gemini to classify the file and drops it into the matching collection.
+2. The browser uploads the bytes directly to Supabase Storage, then calls `POST /api/files/commit`. The API checks that the object exists and matches the reserved size. It changes the file to `extracting` and queues the job in one database transaction. Repeating commit returns the existing file.
+3. The extract worker saves the text and marks the file `ready`. Postgres can search the text immediately. When Gemini is configured, the worker queues semantic indexing and categorization in the same transaction.
+4. The embed worker computes all replacement vectors before it changes the index. It saves the chunks and file centroid together, so provider failures leave the previous vectors available for search.
+5. The categorize worker uses Workers AI or Gemini to classify the file and link it to an automatic collection.
 
 **Search.** `GET /api/search` runs two queries in parallel: Postgres full-text search against a generated `tsvector` column, and vector similarity against the chunk embeddings. The two result lists are combined with Reciprocal Rank Fusion so that something ranking well in either method rises to the top. If the embedding call fails, search falls back to keyword-only rather than erroring.
 
@@ -61,18 +61,18 @@ A request to upload a file is quick. The slow, interesting work happens afterwar
 
 ## Getting started
 
-You will need Node.js 22, a Supabase project with a storage bucket named `files`, and a Google Gemini API key.
+You will need Node.js 22 and a Supabase project with a private storage bucket named `files`. Gemini is optional. Leave its key blank for keyword search across filenames, selectable PDF text, and plain-text files.
 
 ```bash
 npm install
 cp .env.example .env     # then fill in the values below
-npm run db:push          # apply the schema to your database
+npm run db:migrate       # apply all SQL migrations to your development database
 npm run dev              # start the dev server with hot reload
 ```
 
 Once it is running, `GET http://localhost:4000/health` returns `{ "ok": true }`.
 
-`npm run db:push` applies the Drizzle schema directly, which is the fastest path in development. The migration files in `drizzle/` are the source of truth for production. The environment is validated at startup in `src/env.ts`, and the process exits if anything required is missing.
+`npm run db:migrate` applies the SQL migrations in `drizzle/` in order. Run it against a fresh staging database first. The SQL migrations include the generated keyword-search column and its index. The environment is validated at startup in `src/env.ts`.
 
 ## Environment variables
 
@@ -81,12 +81,13 @@ Once it is running, `GET http://localhost:4000/health` returns `{ "ok": true }`.
 | `SUPABASE_URL` | yes | Your Supabase project URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | yes | Service-role key. Server only, never send it to the browser |
 | `DATABASE_URL` | yes | Supabase session pooler connection string (port 5432) |
-| `GEMINI_API_KEY` | yes | Google Gemini API key |
+| `WORKER_API_TOKEN`, `ACCOUNT_ID` | no | Configure both to use Workers AI for embeddings, transcription, and automatic categorization |
+| `GEMINI_API_KEY` | no | Enables OCR, image descriptions, automatic categorization, chat, and embeddings when Workers AI is unconfigured |
 | `PORT` | no | Defaults to `4000` |
 | `CORS_ORIGIN` | no | Allowed frontend origin. Defaults to `http://localhost:3000` |
 | `PUBLIC_APP_URL` | no | Base URL used when building public share links |
 | `STORAGE_BUCKET` | no | Storage bucket name. Defaults to `files` |
-| `OPENROUTER_API_KEY` | no | Enables audio and video transcription. Without it, media still uploads but is not transcribed |
+| `OPENROUTER_API_KEY` | no | Enables audio and video transcription when Workers AI is unconfigured |
 
 ## Project structure
 
@@ -169,7 +170,7 @@ Every route below is under `/api` and requires a Supabase token in the `Authoriz
 |---|---|---|
 | `extract-file` | After commit | Downloads the file, extracts text by type (PDF, OCR, transcription, image description), marks it `ready`, then queues embed and categorize |
 | `embed-file` | After extract | Chunks the text, embeds it with Gemini, stores vectors, and computes the per-file average for duplicate detection |
-| `categorize-file` | After extract | Classifies the file with Gemini and links it to a collection |
+| `categorize-file` | After extract | Classifies the file with Workers AI or Gemini and links it to an automatic collection |
 | `purge-trash` | Daily, 03:00 UTC | Permanently deletes files left in the trash beyond the retention window, including their stored blobs |
 
 ## Database
@@ -198,6 +199,18 @@ npm start            # run the compiled server
 npm run db:push      # apply the schema to the database
 npm run db:generate  # generate a migration from schema changes
 ```
+
+### Cloudflare Workers AI staging
+
+Use the [Workers Free plan](https://developers.cloudflare.com/workers-ai/platform/pricing/) for the shared daily allowance of 10,000 neurons. Set `WORKER_API_TOKEN` and `ACCOUNT_ID` together. EmbeddingGemma 2 handles queries and documents. Whisper Large V3 Turbo transcribes audio and video in 60-second segments through the existing extraction worker. Gemma 4 assigns each file one automatic category using file metadata and up to 1,500 characters of extracted text. Leave `GEMINI_API_KEY` empty for staging that uses Cloudflare for AI calls.
+
+Apply the migrations before restarting API and worker processes. Older vectors remain available for Gemini and qualify for Cloudflare search after re-indexing. To enqueue an initial batch from your staging backend directory, run
+
+```powershell
+node scripts/backfill-embeddings.mjs --model=@cf/google/embeddinggemma-2 --limit=25
+```
+
+Run another batch once the current jobs finish. Keyword lookup is available while embeddings are pending or the Cloudflare quota is exhausted. Retry failed media processing after the daily Cloudflare reset at 00:00 UTC.
 
 There is no separate linter or test runner; type-checking happens through `npm run build`. The `scripts/` folder holds one-off maintenance tasks, for example backfilling embeddings or re-running categorization across existing files.
 

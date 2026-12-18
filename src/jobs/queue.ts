@@ -1,4 +1,6 @@
-import { PgBoss } from "pg-boss";
+import { fromDrizzle, PgBoss } from "pg-boss";
+import { sql, type SQL } from "drizzle-orm";
+import type { db } from "../db/client.js";
 import { env } from "../env.js";
 
 /* -------------------------------------------------------------------------- */
@@ -15,6 +17,24 @@ export type ExtractPayload = { fileId: string };
 export type EmbedPayload = { fileId: string };
 export type CategorizePayload = { fileId: string };
 export type PurgeTrashPayload = Record<string, never>;
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+export function queueInTransaction(tx: Transaction) {
+  // Drizzle expands arrays as SQL lists unless explicitly bound. pg-boss
+  // passes UUID arrays and expects the postgres-js rows inside an object.
+  const bind = (strings: TemplateStringsArray, ...values: unknown[]) =>
+    sql(strings, ...values.map((value) => sql.param(value)));
+  return {
+    db: fromDrizzle({
+      async execute(query) {
+        // fromDrizzle builds this query with the Drizzle sql tag passed here.
+        const rows = await tx.execute(query as SQL);
+        return { rows: [...rows] };
+      },
+    }, bind),
+  };
+}
 
 /* -------------------------------------------------------------------------- */
 /* Singleton — pg-boss connects on start() and maintains its own pool. We      */

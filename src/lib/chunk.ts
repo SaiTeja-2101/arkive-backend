@@ -9,20 +9,17 @@
 /*   - OVERLAP    ≈ 50 tokens   — preserves continuity across chunk boundaries */
 /*                                so an answer split mid-paragraph is still    */
 /*                                retrievable                                  */
-/*   - MIN_CHARS              — anything tiny goes as a single chunk           */
 /* -------------------------------------------------------------------------- */
 
 const MAX_CHARS = 2000;
 const OVERLAP_CHARS = 200;
-const MIN_CHARS = 80;
 
 /**
  * Split text into sentence-ish fragments. Catches `.`, `!`, `?` followed by
  * whitespace, with a fallback to the whole input if no terminator is found.
  */
 function splitSentences(text: string): string[] {
-  const parts = text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g);
-  return parts ?? [text];
+  return text.split(/(?<=[.!?])(?= )/u);
 }
 
 export function chunkText(input: string): string[] {
@@ -37,10 +34,11 @@ export function chunkText(input: string): string[] {
   for (const sentence of sentences) {
     // A single huge sentence (e.g. a CSV row with no punctuation) — slice it.
     if (sentence.length > MAX_CHARS) {
-      if (current.trim().length >= MIN_CHARS) chunks.push(current.trim());
+      const section = current + sentence;
       current = "";
-      for (let i = 0; i < sentence.length; i += MAX_CHARS - OVERLAP_CHARS) {
-        chunks.push(sentence.slice(i, i + MAX_CHARS));
+      for (let start = 0; start < section.length; start += MAX_CHARS - OVERLAP_CHARS) {
+        chunks.push(section.slice(start, start + MAX_CHARS).trim());
+        if (start + MAX_CHARS >= section.length) break;
       }
       continue;
     }
@@ -52,11 +50,11 @@ export function chunkText(input: string): string[] {
 
     // Flush — and seed the next chunk with the tail of this one (overlap).
     chunks.push(current.trim());
-    const tail = current.slice(-OVERLAP_CHARS);
-    current = tail + sentence;
+    const overlap = Math.min(OVERLAP_CHARS, MAX_CHARS - sentence.length);
+    current = current.slice(Math.max(0, current.length - overlap)) + sentence;
   }
 
-  if (current.trim().length >= MIN_CHARS) chunks.push(current.trim());
+  if (current.trim()) chunks.push(current.trim());
   return chunks;
 }
 
