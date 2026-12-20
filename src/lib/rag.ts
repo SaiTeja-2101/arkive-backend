@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { activeEmbeddingModel, embedQuery, toPgVector } from "./embedding.js";
+import { activeEmbeddingModel, canUseEmbeddings, embedQuery, toPgVector } from "./embedding.js";
 import type { SourceRef } from "../db/schema.js";
 
 /* -------------------------------------------------------------------------- */
@@ -43,15 +43,24 @@ RULES
 7. Never fabricate a citation or reference a file that isn't in the sources.`;
 
 /**
- * Retrieve the top-K chunks across this user's non-deleted files, ranked by
- * cosine distance to the embedded question. Returns the raw hits in order.
+ * Reserve room for exact keyword matches alongside semantic passages, so a
+ * named event in a keyword-only file can still be cited.
  */
 export async function retrieveChunks(
   userId: string,
   question: string,
   topK: number,
 ): Promise<ChunkHit[]> {
-  const queryEmbedding = await embedQuery(question);
+  const [keywords, semantic] = await Promise.all([
+    retrieveKeywordPassages(userId, question, Math.min(topK, 3)),
+    retrieveSemanticPassages(userId, question, topK),
+  ]);
+  return [...keywords, ...semantic].slice(0, topK);
+}
+
+async function retrieveSemanticPassages(userId: string, question: string, topK: number): Promise<ChunkHit[]> {
+  const queryEmbedding = canUseEmbeddings() ? await embedQuery(question).catch(() => null) : null;
+  if (!queryEmbedding) return [];
   const vecLiteral = toPgVector(queryEmbedding);
   const hits = (await db.execute(sql`
     SELECT
@@ -73,6 +82,23 @@ export async function retrieveChunks(
     LIMIT ${topK}
   `)) as unknown as ChunkHit[];
   return hits;
+}
+
+async function retrieveKeywordPassages(userId: string, question: string, topK: number): Promise<ChunkHit[]> {
+  const hits = await db.execute(sql`
+    WITH query AS (SELECT websearch_to_tsquery('english', ${question}) AS terms)
+    SELECT f.id, f.id AS file_id, f.name AS file_name, f.mime AS file_mime, f.size AS file_size,
+      0 AS chunk_index, 1 AS distance,
+      left(ts_headline('english', coalesce(nullif(f.extracted_text, ''), f.name), query.terms,
+        'StartSel=[[h]], StopSel=[[/h]], MaxFragments=2, MaxWords=70, MinWords=15'), 2000) AS content
+    FROM file_objects f
+    CROSS JOIN query
+    WHERE f.user_id = ${userId} AND f.deleted_at IS NULL AND f.status = 'ready'
+      AND f.tsv @@ query.terms
+    ORDER BY ts_rank_cd(f.tsv, query.terms) DESC, f.created_at DESC, f.id
+    LIMIT ${topK}
+  `) as unknown as ChunkHit[];
+  return hits.map((hit) => ({ ...hit, content: hit.content.replaceAll("[[h]]", "").replaceAll("[[/h]]", "") }));
 }
 
 /**

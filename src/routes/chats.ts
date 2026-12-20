@@ -12,8 +12,7 @@ import {
   groupHitsBySource,
   buildContextMessage,
 } from "../lib/rag.js";
-import { generateTitle } from "../lib/title-gen.js";
-import { GeminiBillingError } from "../lib/gemini-availability.js";
+import { titleFromQuestion } from "../lib/title-gen.js";
 import { answerFromFile, fileChatCondition, fileChatStatus, getChatFile } from "../lib/file-chat.js";
 import { WorkersAIError } from "../lib/workers-ai.js";
 
@@ -174,7 +173,7 @@ chatsRouter.delete(
 /*   4. Retrieve top-K chunks for THIS turn, group, emit `sources` event       */
 /*   5. Stream answer deltas                                                   */
 /*   6. Persist the assistant message + bump last_message_at                   */
-/*   7. If chat is still titled "New chat", generate one in the background     */
+/*   7. Name an untitled chat from its question                                 */
 /* -------------------------------------------------------------------------- */
 
 const sendSchema = z.object({
@@ -272,123 +271,73 @@ chatsRouter.post(
     if (!chat) return res.status(404).json({ error: "not_found" });
     if (chat.sourceFileId) return sendFileMessage(res, { ...chat, sourceFileId: chat.sourceFileId }, question, topK);
 
-    // Persist the user turn up-front.
-    await db.insert(chatMessages).values({
-      chatId,
-      role: "user",
-      content: question,
-    });
-
     // Begin NDJSON response.
     res.status(200);
     res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("X-Accel-Buffering", "no");
     res.flushHeaders?.();
+    const abort = new AbortController();
+    const onClose = () => abort.abort();
+    res.once("close", onClose);
 
     try {
-      // Load prior turns (excluding the just-inserted user message — we'll
-      // add it ourselves as the last turn with context attached).
       const recent = await db
-        .select()
+        .select({ role: chatMessages.role, content: chatMessages.content })
         .from(chatMessages)
         .where(eq(chatMessages.chatId, chatId))
         .orderBy(desc(chatMessages.createdAt))
-        .limit(MAX_PRIOR_TURNS + 1); // +1 to drop the row we just inserted
+        .limit(MAX_PRIOR_TURNS + 1);
 
-      const priorTurns: ChatTurn[] = recent
-        .slice(1) // drop the freshly-inserted user message
-        .reverse() // chronological
-        .map((m) => ({
-          role: m.role === "assistant" ? "model" : "user",
-          content: m.content,
-        }));
+      // A retry can reuse a question previously saved before a provider error.
+      const retry = recent[0]?.role === "user" && recent[0].content === question;
+      if (!retry) await db.insert(chatMessages).values({ chatId, role: "user", content: question });
+      const start = retry ? 1 : 0;
+      const priorTurns: ChatTurn[] = recent.slice(start, start + MAX_PRIOR_TURNS).reverse();
 
-      // Retrieval for this turn.
       const hits = await retrieveChunks(u.id, question, topK);
-
-      if (hits.length === 0) {
-        const emptyAnswer = "I couldn't find anything in your files about that.";
-        writeEvent(res, { type: "sources", sources: [] });
-        writeEvent(res, { type: "delta", text: emptyAnswer });
-        writeEvent(res, { type: "done" });
-        res.end();
-
-        await db.insert(chatMessages).values({
-          chatId,
-          role: "assistant",
-          content: emptyAnswer,
-          sources: [],
-        });
-        await db
-          .update(chats)
-          .set({ lastMessageAt: new Date(), updatedAt: new Date() })
-          .where(eq(chats.id, chatId));
-        return;
-      }
-
       const { sources, orderedChunks } = groupHitsBySource(hits);
       writeEvent(res, { type: "sources", sources });
 
-      const userTurn: ChatTurn = {
-        role: "user",
-        content: buildContextMessage(orderedChunks, question),
-      };
-
       let assistantText = "";
-      for await (const delta of streamChat({
-        systemInstruction: SYSTEM_INSTRUCTION,
-        turns: [...priorTurns, userTurn],
-        temperature: 0.3,
-        maxOutputTokens: 800,
-      })) {
-        assistantText += delta;
-        writeEvent(res, { type: "delta", text: delta });
+      if (hits.length === 0) {
+        assistantText = "I couldn't find anything in your files about that.";
+        writeEvent(res, { type: "delta", text: assistantText });
+      } else {
+        const userTurn: ChatTurn = { role: "user", content: buildContextMessage(orderedChunks, question) };
+        for await (const delta of streamChat({
+          systemInstruction: SYSTEM_INSTRUCTION,
+          turns: [...priorTurns, userTurn],
+          signal: abort.signal,
+        })) {
+          assistantText += delta;
+          writeEvent(res, { type: "delta", text: delta });
+        }
       }
 
+      await db.transaction(async (tx) => {
+        await tx.insert(chatMessages).values({ chatId, role: "assistant", content: assistantText, sources });
+        const now = new Date();
+        await tx.update(chats).set({
+          title: sql`case when ${chats.title} = 'New chat' then ${titleFromQuestion(question)} else ${chats.title} end`,
+          lastMessageAt: now,
+          updatedAt: now,
+        }).where(eq(chats.id, chatId));
+      });
       writeEvent(res, { type: "done" });
       res.end();
-
-      // Persist assistant message + bump timestamp.
-      await db.insert(chatMessages).values({
-        chatId,
-        role: "assistant",
-        content: assistantText,
-        sources,
+    } catch (error) {
+      if (res.destroyed) return;
+      const quotaReached = error instanceof WorkersAIError && error.code === 3036;
+      if (!quotaReached) console.warn("[chats] library answer unavailable", error instanceof Error ? error.name : "Error");
+      writeEvent(res, {
+        type: "error",
+        message: quotaReached ? "Today’s AI allowance is used up. Try again after the daily reset."
+          : "Atlas is temporarily unavailable. Try your question again in a moment.",
       });
-      await db
-        .update(chats)
-        .set({ lastMessageAt: new Date(), updatedAt: new Date() })
-        .where(eq(chats.id, chatId));
-
-      // Background: generate a real title for newly-created chats.
-      if (chat.title === "New chat") {
-        generateTitle(question, assistantText.slice(0, 200))
-          .then((title) =>
-            db
-              .update(chats)
-              .set({ title })
-              .where(eq(chats.id, chatId)),
-          )
-          .catch((err) => {
-            if (!(err instanceof GeminiBillingError)) console.error("[chats] title gen failed:", err);
-          });
-      }
-    } catch (err) {
-      if (!(err instanceof GeminiBillingError)) console.error("[chats] message failed:", err);
-      try {
-        writeEvent(res, {
-          type: "error",
-          message: (err as Error).message ?? "chat_failed",
-        });
-      } catch {
-        /* response may already be closed */
-      }
-      try {
-        res.end();
-      } catch {
-        /* same */
-      }
+      res.end();
+    } finally {
+      res.off("close", onClose);
     }
   }),
 );
