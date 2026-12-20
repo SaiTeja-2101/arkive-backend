@@ -39,6 +39,7 @@ export const fileStatus = pgEnum("file_status", [
 ]);
 
 export const collectionKind = pgEnum("collection_kind", ["auto", "manual"]);
+export const imageTextStatus = pgEnum("image_text_status", ["ready", "empty", "unsupported", "unavailable"]);
 
 /* -------------------------------------------------------------------------- */
 /* users — mirror of Supabase auth.users                                       */
@@ -75,6 +76,7 @@ export const fileObjects = pgTable(
     sha256: text("sha256").notNull(),
     storagePath: text("storage_path").notNull(),
     extractedText: text("extracted_text"),
+    imageTextStatus: imageTextStatus("image_text_status"),
     // File-level centroid (mean of chunks). Maintained by the embed worker
     // after chunks land. Null until embedding finishes; null on files that
     // never produce chunks (images, failed extraction). Indexed via HNSW in
@@ -199,6 +201,8 @@ export const chats = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     title: text("title").default("New chat").notNull(),
+    // Keep the scope after a file is purged. A null ID means library-wide chat.
+    sourceFileId: uuid("source_file_id"),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),

@@ -175,6 +175,7 @@ const FILE_SELECT_WITH_COLLECTIONS = sql`
     f.sha256,
     f.storage_path   AS "storagePath",
     f.extracted_text AS "extractedText",
+    f.image_text_status AS "imageTextStatus",
     f.status,
     CASE
       WHEN f.embedding_model = ${activeEmbeddingModel}

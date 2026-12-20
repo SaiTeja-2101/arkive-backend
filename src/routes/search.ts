@@ -8,6 +8,7 @@ import { ah } from "../lib/asyncHandler.js";
 import { activeEmbeddingModel, canUseEmbeddings, embedQuery, GeminiEmbeddingHttpError, toPgVector } from "../lib/embedding.js";
 import { GeminiBillingError } from "../lib/gemini-availability.js";
 import { WorkersAIError } from "../lib/workers-ai.js";
+import { MIN_SEMANTIC_SIMILARITY } from "../lib/rag.js";
 
 export const searchRouter = Router();
 searchRouter.use(ah(requireAuth));
@@ -83,8 +84,6 @@ const HEADLINE_OPTS =
 
 const RRF_K = 60;
 const CANDIDATES_PER_SIDE = 50;
-// Calibrated against matching paraphrases and unrelated queries on EmbeddingGemma 2.
-const MIN_SEMANTIC_SIMILARITY = 0.66;
 
 type FtsRow = {
   id: string;

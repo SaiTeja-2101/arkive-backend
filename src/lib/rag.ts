@@ -28,6 +28,9 @@ export type GroupedSources = {
   orderedChunks: { source: SourceRef; chunk: ChunkHit }[];
 };
 
+// Calibrated against matching paraphrases and unrelated queries on EmbeddingGemma 2.
+export const MIN_SEMANTIC_SIMILARITY = 0.66;
+
 export const SYSTEM_INSTRUCTION = `You are Atlas, the assistant inside Arkive — a personal file workspace. You help the user find, identify, and understand their own files using the <source> blocks below (each block is an excerpt from one of their files, and for images it is an AI description of the picture).
 
 RULES

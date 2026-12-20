@@ -2,13 +2,14 @@ import type { PgBoss } from "pg-boss";
 import { and, eq, isNull } from "drizzle-orm";
 import { PDFParse } from "pdf-parse";
 import { db } from "../db/client.js";
-import { fileObjects } from "../db/schema.js";
+import { fileChunks, fileObjects } from "../db/schema.js";
 import { supabaseAdmin } from "../lib/supabase-admin.js";
 import { transcribe, transcriptionConfigured } from "../lib/transcribe.js";
 import { embeddingsConfigured } from "../lib/embedding.js";
 import { canCategorize } from "./categorize.js";
-import { describeImage } from "../lib/describe-image.js";
+import { readImage } from "../lib/describe-image.js";
 import { ocrDocument } from "../lib/ocr.js";
+import { extractDocxText, isDocx } from "../lib/docx.js";
 import { env } from "../env.js";
 import { canUseGemini, GeminiBillingError } from "../lib/gemini-availability.js";
 import {
@@ -33,8 +34,11 @@ function sanitizeText(text: string): string {
 /* -------------------------------------------------------------------------- */
 async function extractText(
   buf: Buffer,
-  mime: string,
+  file: Pick<typeof fileObjects.$inferSelect, "mime" | "name">,
 ): Promise<string | null> {
+  if (isDocx(file)) return sanitizeText(await extractDocxText(buf));
+
+  const { mime } = file;
   if (mime === "application/pdf") {
     const parser = new PDFParse({ data: new Uint8Array(buf) });
     let text = "";
@@ -65,18 +69,6 @@ async function extractText(
   // flows through the same embed + categorize pipeline as any other text.
   if (mime.startsWith("audio/") || mime.startsWith("video/")) {
     return transcriptionConfigured ? sanitizeText(await transcribe(buf, mime)) : null;
-  }
-
-  // images — Gemini Vision (Phase 11.5): transcribe visible text + describe the
-  // image so screenshots/photos become searchable and auto-categorised.
-  if (mime.startsWith("image/")) {
-    if (!canUseGemini()) return null;
-    try {
-      return sanitizeText(await describeImage(buf, mime));
-    } catch (error) {
-      if (error instanceof GeminiBillingError) return null;
-      throw error;
-    }
   }
 
   return null;
@@ -110,18 +102,29 @@ export async function processExtract(fileId: string): Promise<void> {
 
   const buf = Buffer.from(await blob.arrayBuffer());
   if (buf.length !== row.size) throw new Error("Uploaded file size does not match the reservation");
-  const extracted = await extractText(buf, row.mime);
+  const image = row.mime.startsWith("image/") ? await readImage(buf, row.mime) : null;
+  const extracted = image ? image.extractedText ?? row.extractedText : await extractText(buf, row);
+  const imageTextChanged = image !== null && extracted !== row.extractedText;
 
   await db.transaction(async (tx) => {
     const [updated] = await tx.update(fileObjects)
-      .set({ extractedText: extracted, status: "ready" })
+      .set({
+        extractedText: extracted,
+        status: "ready",
+        ...(image && { imageTextStatus: image.status }),
+        ...(imageTextChanged && { embedding: null }),
+      })
       .where(and(eq(fileObjects.id, fileId), eq(fileObjects.status, row.status), isNull(fileObjects.deletedAt)))
       .returning({ id: fileObjects.id });
     if (!updated) return;
-    const embed = Boolean(extracted) && embeddingsConfigured;
+    if (imageTextChanged && row.extractedText !== null) {
+      await tx.delete(fileChunks).where(eq(fileChunks.fileId, fileId));
+    }
+    const embed = Boolean(extracted) && embeddingsConfigured && (!image || imageTextChanged);
     const categorize = canCategorize();
     if (!embed && !categorize) return;
-    const options = { ...queueInTransaction(tx), id: fileId };
+    // Images can be indexed again after an older job completed with the file ID.
+    const options = { ...queueInTransaction(tx), ...(!image && { id: fileId }) };
     const boss = getBoss();
     if (embed) {
       const payload: EmbedPayload = { fileId };

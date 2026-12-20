@@ -71,6 +71,20 @@
       "when": 1797552000000,
       "tag": "0009_embedding_model",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797724800000,
+      "tag": "0010_chat_file_scope",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797768000000,
+      "tag": "0011_image_text_status",
+      "breakpoints": true
     }
   ]
 }

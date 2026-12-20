@@ -2,7 +2,7 @@ import { Router } from "express";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "../db/client.js";
-import { chats, chatMessages, type SourceRef } from "../db/schema.js";
+import { chats, chatMessages, fileObjects, type SourceRef } from "../db/schema.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { ah } from "../lib/asyncHandler.js";
 import { streamChat, type ChatTurn } from "../lib/llm.js";
@@ -14,6 +14,8 @@ import {
 } from "../lib/rag.js";
 import { generateTitle } from "../lib/title-gen.js";
 import { GeminiBillingError } from "../lib/gemini-availability.js";
+import { answerFromFile, fileChatCondition, fileChatStatus, getChatFile } from "../lib/file-chat.js";
+import { WorkersAIError } from "../lib/workers-ai.js";
 
 export const chatsRouter = Router();
 chatsRouter.use(ah(requireAuth));
@@ -22,19 +24,28 @@ chatsRouter.use(ah(requireAuth));
 /* Chat CRUD                                                                   */
 /* -------------------------------------------------------------------------- */
 
-const newChatSchema = z.object({}).optional();
+const newChatSchema = z.object({ fileId: z.string().uuid().optional() }).optional();
 
 chatsRouter.post(
   "/",
   ah(async (req, res) => {
     const u = req.user!;
-    newChatSchema.parse(req.body);
+    const input = newChatSchema.safeParse(req.body);
+    if (!input.success) return res.status(400).json({ error: "invalid_input" });
+    const fileId = input.data?.fileId;
+    const file = fileId ? await getChatFile(u.id, fileId) : undefined;
+    if (fileId && !file) return res.status(404).json({ error: "file_unavailable" });
     const [row] = await db
       .insert(chats)
-      .values({ userId: u.id })
+      .values({
+        userId: u.id,
+        sourceFileId: fileId,
+        ...(file ? { title: Array.from(file.name).slice(0, 120).join("") } : {}),
+      })
       .returning({
         id: chats.id,
         title: chats.title,
+        sourceFileId: chats.sourceFileId,
         createdAt: chats.createdAt,
         lastMessageAt: chats.lastMessageAt,
       });
@@ -88,6 +99,7 @@ chatsRouter.get(
       .limit(1);
     if (!chat) return res.status(404).json({ error: "not_found" });
 
+    const source = chat.sourceFileId ? await getChatFile(u.id, chat.sourceFileId) : undefined;
     const messages = await db
       .select()
       .from(chatMessages)
@@ -100,6 +112,11 @@ chatsRouter.get(
         title: chat.title,
         createdAt: chat.createdAt,
         lastMessageAt: chat.lastMessageAt,
+        scope: chat.sourceFileId ? {
+          fileId: chat.sourceFileId,
+          name: source?.name ?? null,
+          status: fileChatStatus(source),
+        } : null,
       },
       messages: messages.map((m) => ({
         id: m.id,
@@ -171,6 +188,69 @@ function writeEvent(res: import("express").Response, payload: unknown) {
   res.write(JSON.stringify(payload) + "\n");
 }
 
+async function sendFileMessage(
+  res: import("express").Response,
+  chat: typeof chats.$inferSelect & { sourceFileId: string },
+  question: string,
+  topK: number,
+) {
+  const file = await getChatFile(chat.userId, chat.sourceFileId);
+  const status = fileChatStatus(file);
+  if (!file || status !== "ready") {
+    return res.status(status === "file_unavailable" ? 404 : 409).json({ error: status });
+  }
+
+  const start = new Date();
+  const recent = await db
+    .select({ role: chatMessages.role, content: chatMessages.content })
+    .from(chatMessages)
+    .where(eq(chatMessages.chatId, chat.id))
+    .orderBy(desc(chatMessages.createdAt))
+    .limit(4);
+
+  let reply: Awaited<ReturnType<typeof answerFromFile>>;
+  try {
+    reply = await answerFromFile(chat.userId, file, question, recent.reverse(), topK);
+  } catch (error) {
+    if (error instanceof WorkersAIError && error.code === 3036) {
+      return res.status(429).json({ error: "ai_daily_limit" });
+    }
+    console.warn("[chats] file answer unavailable", error instanceof Error ? error.name : "Error");
+    return res.status(503).json({ error: "ai_unavailable" });
+  }
+  if (res.destroyed) return;
+
+  const result = await db.transaction(async (tx) => {
+    const [current] = await tx.select({ lastMessageAt: chats.lastMessageAt }).from(chats)
+      .where(and(eq(chats.id, chat.id), eq(chats.userId, chat.userId)))
+      .for("update");
+    if (!current) return "not_found";
+    if (current.lastMessageAt.getTime() !== chat.lastMessageAt.getTime()) return "chat_changed";
+    const [activeFile] = await tx.select({ id: fileObjects.id }).from(fileObjects)
+      .where(and(fileChatCondition(chat.userId, file.id), eq(fileObjects.status, "ready"),
+        sql`${fileObjects.extractedText} = ${file.extractedText}`))
+      .for("share");
+    if (!activeFile) return "file_changed";
+
+    const askedAt = new Date(Math.max(start.getTime(), current.lastMessageAt.getTime() + 1));
+    const answeredAt = new Date(Math.max(Date.now(), askedAt.getTime() + 1));
+    await tx.insert(chatMessages).values([
+      { chatId: chat.id, role: "user", content: question, createdAt: askedAt },
+      { chatId: chat.id, role: "assistant", content: reply.answer, sources: reply.sources, createdAt: answeredAt },
+    ]);
+    await tx.update(chats).set({ lastMessageAt: answeredAt, updatedAt: answeredAt }).where(eq(chats.id, chat.id));
+    return "saved";
+  });
+  if (result !== "saved") return res.status(result === "not_found" ? 404 : 409).json({ error: result });
+
+  res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  writeEvent(res, { type: "sources", sources: reply.sources });
+  writeEvent(res, { type: "delta", text: reply.answer });
+  writeEvent(res, { type: "done" });
+  res.end();
+}
+
 chatsRouter.post(
   "/:id/messages",
   ah(async (req, res) => {
@@ -190,6 +270,7 @@ chatsRouter.post(
       .where(and(eq(chats.id, chatId), eq(chats.userId, u.id)))
       .limit(1);
     if (!chat) return res.status(404).json({ error: "not_found" });
+    if (chat.sourceFileId) return sendFileMessage(res, { ...chat, sourceFileId: chat.sourceFileId }, question, topK);
 
     // Persist the user turn up-front.
     await db.insert(chatMessages).values({
