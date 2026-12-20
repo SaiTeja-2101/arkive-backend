@@ -10,12 +10,14 @@ export const QUEUE = {
   EXTRACT: "extract-file",
   EMBED: "embed-file",
   CATEGORIZE: "categorize-file",
+  REVIEW: "suggest-upload-review",
   PURGE_TRASH: "purge-trash",
 } as const;
 
 export type ExtractPayload = { fileId: string };
 export type EmbedPayload = { fileId: string };
 export type CategorizePayload = { fileId: string };
+export type ReviewPayload = { fileId: string };
 export type PurgeTrashPayload = Record<string, never>;
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -57,6 +59,8 @@ export async function startBoss(): Promise<PgBoss> {
   startPromise = (async () => {
     const boss = new PgBoss({
       connectionString: env.DATABASE_URL,
+      // Leave room for Drizzle and migrations on the Supabase session pool.
+      max: 5,
     });
 
     boss.on("error", (err: Error) => {
@@ -88,6 +92,11 @@ export async function startBoss(): Promise<PgBoss> {
       policy: "standard",
       retryLimit: 3,
       retryDelay: 30,
+      retryBackoff: true,
+    });
+    await boss.createQueue(QUEUE.REVIEW, {
+      retryLimit: 2,
+      retryDelay: 15,
       retryBackoff: true,
     });
     // Housekeeping: hard-delete files that have sat in Trash past the retention

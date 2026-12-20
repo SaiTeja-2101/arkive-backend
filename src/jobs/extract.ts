@@ -2,7 +2,7 @@ import type { PgBoss } from "pg-boss";
 import { and, eq, isNull } from "drizzle-orm";
 import { PDFParse } from "pdf-parse";
 import { db } from "../db/client.js";
-import { fileChunks, fileObjects } from "../db/schema.js";
+import { fileChunks, fileObjects, uploadReviews } from "../db/schema.js";
 import { supabaseAdmin } from "../lib/supabase-admin.js";
 import { transcribe, transcriptionConfigured } from "../lib/transcribe.js";
 import { embeddingsConfigured } from "../lib/embedding.js";
@@ -19,6 +19,7 @@ import {
   type CategorizePayload,
   type EmbedPayload,
   type ExtractPayload,
+  type ReviewPayload,
 } from "./queue.js";
 
 /* -------------------------------------------------------------------------- */
@@ -111,7 +112,7 @@ export async function processExtract(fileId: string): Promise<void> {
       .set({
         extractedText: extracted,
         status: "ready",
-        ...(image && { imageTextStatus: image.status }),
+        ...(image && { imageTextStatus: image.status, ocrText: image.ocrText ?? row.ocrText }),
         ...(imageTextChanged && { embedding: null }),
       })
       .where(and(eq(fileObjects.id, fileId), eq(fileObjects.status, row.status), isNull(fileObjects.deletedAt)))
@@ -122,7 +123,6 @@ export async function processExtract(fileId: string): Promise<void> {
     }
     const embed = Boolean(extracted) && embeddingsConfigured && (!image || imageTextChanged);
     const categorize = canCategorize();
-    if (!embed && !categorize) return;
     // Images can be indexed again after an older job completed with the file ID.
     const options = { ...queueInTransaction(tx), ...(!image && { id: fileId }) };
     const boss = getBoss();
@@ -133,6 +133,14 @@ export async function processExtract(fileId: string): Promise<void> {
     if (categorize) {
       const payload: CategorizePayload = { fileId };
       await boss.send(QUEUE.CATEGORIZE, payload, options);
+    }
+    if (row.originalName) {
+      const [review] = await tx.select({ fileId: uploadReviews.fileId }).from(uploadReviews)
+        .where(and(eq(uploadReviews.fileId, fileId), eq(uploadReviews.state, "preparing")));
+      if (review) {
+        const payload: ReviewPayload = { fileId };
+        await boss.send(QUEUE.REVIEW, payload, queueInTransaction(tx));
+      }
     }
   });
 }

@@ -127,13 +127,20 @@ searchRouter.get(
 
     // Fire FTS and the query embedding in parallel. Vector search waits for
     // the embedding to come back, so embedding is the critical path.
+    const textQuery = sql`websearch_to_tsquery('english', ${q})`;
+    // A dotted filename can be parsed as one token. Also index the words
+    // separated by the extension or common filename delimiters.
+    const aliasVector = sql`to_tsvector('english', f.original_name || ' ' || translate(f.original_name, '._-', '   '))`;
+    const aliasMatch = sql`f.original_name IS NOT NULL AND f.original_name <> f.name
+      AND ${aliasVector} @@ ${textQuery}`;
     const ftsPromise = db.execute(sql`
       SELECT
         id, name, mime, size, status, created_at,
         ts_headline(
           'english',
-          coalesce(extracted_text, name),
-          websearch_to_tsquery('english', ${q}),
+          CASE WHEN (${aliasMatch}) AND NOT (f.tsv @@ ${textQuery})
+            THEN f.original_name ELSE coalesce(extracted_text, name) END,
+          ${textQuery},
           ${HEADLINE_OPTS}
         ) AS snippet
       FROM file_objects f
@@ -141,10 +148,11 @@ searchRouter.get(
         f.user_id = ${u.id}
         AND f.deleted_at IS NULL
         AND f.status <> 'uploaded'
-        AND f.tsv @@ websearch_to_tsquery('english', ${q})
+        AND (f.tsv @@ ${textQuery} OR (${aliasMatch}))
         ${typeFilter}
         ${collectionFilter}
-      ORDER BY ts_rank_cd(f.tsv, websearch_to_tsquery('english', ${q})) DESC,
+      ORDER BY greatest(ts_rank_cd(f.tsv, ${textQuery}),
+        CASE WHEN (${aliasMatch}) THEN ts_rank_cd(${aliasVector}, ${textQuery}) ELSE 0 END) DESC,
                f.created_at DESC, f.id
       LIMIT ${CANDIDATES_PER_SIDE}
     `).then((rows) => rows as unknown as FtsRow[]);

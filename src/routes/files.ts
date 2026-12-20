@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { fileObjects, shareLinks } from "../db/schema.js";
+import { fileObjects, shareLinks, uploadReviews, type FileObject } from "../db/schema.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { supabaseAdmin } from "../lib/supabase-admin.js";
 import { withThumbUrls } from "../lib/thumb-urls.js";
@@ -13,6 +13,7 @@ import { shareUrl } from "./shares.js";
 import { getBoss, queueInTransaction, QUEUE } from "../jobs/queue.js";
 import { retryFileProcessing } from "../jobs/retry-file.js";
 import { activeEmbeddingModel } from "../lib/embedding.js";
+import { isReviewableUpload } from "../lib/upload-review.js";
 
 export const filesRouter = Router();
 
@@ -46,7 +47,9 @@ async function storedUpload(row: Pick<typeof fileObjects.$inferSelect, "storageP
   return Number(size) === row.size ? "verified" : "size_mismatch";
 }
 
-async function startExtraction(tx: Transaction, fileId: string) {
+async function startExtraction(tx: Transaction, row: FileObject) {
+  const fileId = row.id;
+  const reviewable = isReviewableUpload(row);
   const jobId = await getBoss().send(QUEUE.EXTRACT, { fileId }, {
     ...queueInTransaction(tx), id: fileId,
   });
@@ -54,9 +57,14 @@ async function startExtraction(tx: Transaction, fileId: string) {
 
   const [file] = await tx
     .update(fileObjects)
-    .set({ status: "extracting", uploadExpiresAt: null })
+    .set({
+      status: "extracting",
+      uploadExpiresAt: null,
+      ...(reviewable && { originalName: row.originalName ?? row.name }),
+    })
     .where(eq(fileObjects.id, fileId))
     .returning();
+  if (reviewable) await tx.insert(uploadReviews).values({ fileId }).onConflictDoNothing();
   return file;
 }
 
@@ -90,7 +98,7 @@ filesRouter.post("/upload-url", ah(async (req, res) => {
       if (row.size !== size) return { error: "upload_conflict" };
       const stored = await storedUpload(row);
       if (stored === "verified") {
-        const file = await startExtraction(tx, row.id);
+        const file = await startExtraction(tx, row);
         return { duplicate: true, file };
       }
       if (stored === "size_mismatch") {
@@ -135,7 +143,7 @@ filesRouter.post("/commit", ah(async (req, res) => {
     if (stored !== "verified") return {
       error: stored === "missing" ? "upload_missing" : "upload_size_mismatch",
     };
-    return { file: await startExtraction(tx, row.id) };
+    return { file: await startExtraction(tx, row) };
   });
 
   if (result.error) {

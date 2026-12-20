@@ -1,7 +1,7 @@
 import type { PgBoss } from "pg-boss";
 import { eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { fileObjects, fileCollections, type FileObject } from "../db/schema.js";
+import { fileObjects, fileCollections, uploadReviews, type FileObject } from "../db/schema.js";
 import { oneShotText } from "../lib/gemini-text.js";
 import { QUEUE, type CategorizePayload } from "./queue.js";
 import { canUseGemini, GeminiBillingError } from "../lib/gemini-availability.js";
@@ -141,20 +141,27 @@ export async function processCategorize(fileId: string): Promise<void> {
     return;
   }
 
-  const slug = await classifyFile(row);
+  const slug = await classifyFile({ ...row, name: row.originalName ?? row.name });
   const name = SLUG_TO_NAME.get(slug)!;
 
   const applied = await db.transaction(async (tx) => {
     const [current] = await tx.select({
       name: fileObjects.name,
+      originalName: fileObjects.originalName,
       mime: fileObjects.mime,
       extractedText: fileObjects.extractedText,
       status: fileObjects.status,
       deletedAt: fileObjects.deletedAt,
     }).from(fileObjects).where(eq(fileObjects.id, fileId)).for("update");
     if (!current || current.deletedAt || current.status !== "ready"
-      || current.name !== row.name || current.mime !== row.mime || current.extractedText !== row.extractedText) {
+      || (current.originalName ?? current.name) !== (row.originalName ?? row.name)
+      || current.mime !== row.mime || current.extractedText !== row.extractedText) {
       return false;
+    }
+    if (current.originalName) {
+      const [review] = await tx.select({ override: uploadReviews.filingOverride }).from(uploadReviews)
+        .where(eq(uploadReviews.fileId, fileId));
+      if (review?.override) return false;
     }
 
     const inserted = (await tx.execute(sql`

@@ -7,6 +7,10 @@ import { runWorkersAI, WORKERS_CLASSIFICATION_MODEL, WorkersAIError, workersAICo
 const MAX_IMAGE_TEXT_BYTES = 10 * 1024 * 1024;
 const SCREENSHOT_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
+export function supportsImageText(mime: string, size: number): boolean {
+  return size <= MAX_IMAGE_TEXT_BYTES && SCREENSHOT_MIMES.has(mime);
+}
+
 const IMAGE_TEXT_PROMPT = [
   "Read the visible text in this image. Return JSON with exactly two string fields, text and description.",
   "For text, transcribe the readable characters verbatim in reading order. Preserve line breaks, spelling, punctuation, and identifiers.",
@@ -20,6 +24,7 @@ const imageResult = z.object({ text: z.string(), description: z.string() });
 export async function readImage(buf: Buffer, mime: string): Promise<{
   status: NonNullable<FileObject["imageTextStatus"]>;
   extractedText: string | null;
+  ocrText?: string;
 }> {
   if (buf.length > MAX_IMAGE_TEXT_BYTES) return { status: "unsupported", extractedText: null };
   if (!SCREENSHOT_MIMES.has(mime)) {
@@ -83,6 +88,7 @@ export async function readImage(buf: Buffer, mime: string): Promise<{
   return {
     status: text ? "ready" : "empty",
     extractedText: [text, description].filter(Boolean).join("\n\n"),
+    ocrText: text,
   };
 }
 

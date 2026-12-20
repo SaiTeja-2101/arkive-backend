@@ -4,6 +4,7 @@ import { env } from "./env.js";
 import { meRouter } from "./routes/me.js";
 import { filesRouter } from "./routes/files.js";
 import { searchRouter } from "./routes/search.js";
+import { uploadReviewsRouter } from "./routes/upload-reviews.js";
 import { chatsRouter } from "./routes/chats.js";
 import { collectionsRouter } from "./routes/collections.js";
 import { suggestionsRouter } from "./routes/suggestions.js";
@@ -13,6 +14,7 @@ import { startBoss, stopBoss } from "./jobs/queue.js";
 import { registerExtractWorker } from "./jobs/extract.js";
 import { registerEmbedWorker } from "./jobs/embed.js";
 import { registerCategorizeWorker } from "./jobs/categorize.js";
+import { registerUploadReviewWorker } from "./jobs/upload-review.js";
 import { registerPurgeTrashWorker } from "./jobs/purge-trash.js";
 
 const app = express();
@@ -35,6 +37,7 @@ app.get("/health", (_req, res) => {
 app.use("/api", meRouter);
 app.use("/api/files", filesRouter);
 app.use("/api/search", searchRouter);
+app.use("/api/upload-reviews", uploadReviewsRouter);
 app.use("/api/chats", chatsRouter);
 app.use("/api/collections", collectionsRouter);
 app.use("/api/suggestions", suggestionsRouter);
@@ -55,6 +58,7 @@ async function main() {
   await registerExtractWorker(boss);
   await registerEmbedWorker(boss);
   await registerCategorizeWorker(boss);
+  await registerUploadReviewWorker(boss);
   await registerPurgeTrashWorker(boss);
 
   const server = app.listen(env.PORT, () => {

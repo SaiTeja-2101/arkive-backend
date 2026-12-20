@@ -76,6 +76,9 @@ export const fileObjects = pgTable(
     sha256: text("sha256").notNull(),
     storagePath: text("storage_path").notNull(),
     extractedText: text("extracted_text"),
+    originalName: text("original_name"),
+    ocrText: text("ocr_text"),
+    reviewRevision: integer("review_revision").default(0).notNull(),
     imageTextStatus: imageTextStatus("image_text_status"),
     // File-level centroid (mean of chunks). Maintained by the embed worker
     // after chunks land. Null until embedding finishes; null on files that
@@ -189,6 +192,24 @@ export const fileCollections = pgTable(
   },
   (t) => [primaryKey({ columns: [t.fileId, t.collectionId] })],
 );
+
+export type UploadReviewUndo = {
+  revision: number;
+  previousName: string;
+  added: string[];
+  removed: string[];
+  previousFilingOverride: boolean;
+};
+
+export const uploadReviews = pgTable("upload_reviews", {
+  fileId: uuid("file_id").primaryKey().references(() => fileObjects.id, { onDelete: "cascade" }),
+  state: text("state", { enum: ["preparing", "pending", "approved", "skipped"] }).default("preparing").notNull(),
+  suggestedStem: text("suggested_stem"),
+  evidence: text("evidence"),
+  filingOverride: integer("filing_override").default(0).notNull(),
+  undo: jsonb("undo").$type<UploadReviewUndo>(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
 
 /* -------------------------------------------------------------------------- */
 /* chats — one row per conversation thread                                     */

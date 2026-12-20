@@ -307,22 +307,14 @@ collectionsRouter.post(
     if (!col) return res.status(404).json({ error: "not_found" });
 
     // Confirm the file belongs to the caller before linking.
-    const [file] = await db
-      .select({ id: fileObjects.id })
-      .from(fileObjects)
-      .where(
-        and(
-          eq(fileObjects.id, parsed.data.fileId),
-          eq(fileObjects.userId, u.id),
-        ),
-      )
-      .limit(1);
-    if (!file) return res.status(404).json({ error: "file_not_found" });
-
-    await db
-      .insert(fileCollections)
-      .values({ fileId: file.id, collectionId: col.id })
-      .onConflictDoNothing();
+    const linked = await db.transaction(async (tx) => {
+      const [file] = await tx.select({ id: fileObjects.id }).from(fileObjects)
+        .where(and(eq(fileObjects.id, parsed.data.fileId), eq(fileObjects.userId, u.id))).for("update");
+      if (!file) return false;
+      await tx.insert(fileCollections).values({ fileId: file.id, collectionId: col.id }).onConflictDoNothing();
+      return true;
+    });
+    if (!linked) return res.status(404).json({ error: "file_not_found" });
 
     return res.json({ ok: true });
   }),
@@ -336,14 +328,13 @@ collectionsRouter.delete(
     const col = await ownedCollection(u.id, req.params.id);
     if (!col) return res.status(404).json({ error: "not_found" });
 
-    await db
-      .delete(fileCollections)
-      .where(
-        and(
-          eq(fileCollections.collectionId, col.id),
-          eq(fileCollections.fileId, req.params.fileId),
-        ),
-      );
+    await db.transaction(async (tx) => {
+      const [file] = await tx.select({ id: fileObjects.id }).from(fileObjects)
+        .where(and(eq(fileObjects.id, req.params.fileId), eq(fileObjects.userId, u.id))).for("update");
+      if (!file) return;
+      await tx.delete(fileCollections)
+        .where(and(eq(fileCollections.collectionId, col.id), eq(fileCollections.fileId, file.id)));
+    });
 
     return res.json({ ok: true });
   }),

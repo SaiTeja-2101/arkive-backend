@@ -85,6 +85,20 @@
       "when": 1797768000000,
       "tag": "0011_image_text_status",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797897600000,
+      "tag": "0013_upload_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797897601000,
+      "tag": "0014_upload_review_filename_search",
+      "breakpoints": true
     }
   ]
 }
