@@ -1,7 +1,7 @@
 import type { PgBoss } from "pg-boss";
 import { eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { fileChunks, fileObjects, suggestions } from "../db/schema.js";
+import { fileChunks, fileObjects, filePdfPages, suggestions } from "../db/schema.js";
 import { chunkText, approximateTokens } from "../lib/chunk.js";
 import { activeEmbeddingModel, embedDocuments, embeddingsConfigured } from "../lib/embedding.js";
 import { GeminiBillingError } from "../lib/gemini-availability.js";
@@ -33,28 +33,35 @@ export async function processEmbed(fileId: string): Promise<void> {
     return;
   }
 
-  const chunks = chunkText(row.extractedText);
+  const pages = row.mime === "application/pdf" && row.pdfPagesIndexed
+    ? await db.select().from(filePdfPages).where(eq(filePdfPages.fileId, fileId)).orderBy(filePdfPages.pageNumber) : [];
+  const chunks = pages.length
+    ? pages.flatMap((page) => chunkText(page.content).map((content) => ({ content, pageNumber: page.pageNumber })))
+    : chunkText(row.extractedText).map((content) => ({ content, pageNumber: null }));
   if (chunks.length === 0) {
     console.log("[embed] zero chunks after splitting, skipping", fileId);
     return;
   }
 
-  const vectors = await embedDocuments(chunks);
+  const vectors = await embedDocuments(chunks.map(({ content }) => content));
 
   const replaced = await db.transaction(async (tx) => {
     const [current] = await tx.select({
       deletedAt: fileObjects.deletedAt,
       extractedText: fileObjects.extractedText,
+      pdfPagesIndexed: fileObjects.pdfPagesIndexed,
     }).from(fileObjects).where(eq(fileObjects.id, fileId)).for("update");
-    if (!current || current.deletedAt || current.extractedText !== row.extractedText) return false;
+    if (!current || current.deletedAt || current.extractedText !== row.extractedText
+      || current.pdfPagesIndexed !== row.pdfPagesIndexed) return false;
 
     await tx.delete(fileChunks).where(eq(fileChunks.fileId, fileId));
     // Keep each insert comfortably below Postgres' parameter limit.
     for (let start = 0; start < chunks.length; start += 500) {
-      await tx.insert(fileChunks).values(chunks.slice(start, start + 500).map((content, i) => ({
+      await tx.insert(fileChunks).values(chunks.slice(start, start + 500).map(({ content, pageNumber }, i) => ({
         fileId,
         chunkIndex: start + i,
         content,
+        pageNumber,
         embedding: vectors[start + i],
         tokens: approximateTokens(content),
       })));

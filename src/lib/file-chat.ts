@@ -1,6 +1,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { fileObjects, type FileObject, type SourceRef } from "../db/schema.js";
+import { fileObjects, filePdfPages, type FileObject, type SourceRef } from "../db/schema.js";
+import { verifiedPdfPage } from "./pdf-pages.js";
 import { chunkText } from "./chunk.js";
 import { activeEmbeddingModel, canUseEmbeddings, embedQuery, toPgVector } from "./embedding.js";
 import { MIN_SEMANTIC_SIMILARITY } from "./rag.js";
@@ -8,8 +9,9 @@ import { runWorkersAI, WORKERS_CLASSIFICATION_MODEL, WorkersAIError } from "./wo
 
 export const NO_FILE_ANSWER = "I couldn’t find that in this file.";
 
-type ChatFile = Pick<FileObject, "id" | "name" | "size" | "mime" | "status" | "extractedText" | "embeddingModel">;
+type ChatFile = Pick<FileObject, "id" | "name" | "size" | "mime" | "status" | "extractedText" | "embeddingModel" | "pdfPagesIndexed">;
 type PriorTurn = { role: "user" | "assistant"; content: string };
+type Passage = { text: string; pageNumber?: number };
 
 export function fileChatCondition(userId: string, fileId: string) {
   return and(eq(fileObjects.userId, userId), eq(fileObjects.id, fileId), isNull(fileObjects.deletedAt));
@@ -24,6 +26,7 @@ export async function getChatFile(userId: string, fileId: string) {
     status: fileObjects.status,
     extractedText: fileObjects.extractedText,
     embeddingModel: fileObjects.embeddingModel,
+    pdfPagesIndexed: fileObjects.pdfPagesIndexed,
   }).from(fileObjects).where(fileChatCondition(userId, fileId)).limit(1);
   return file;
 }
@@ -35,14 +38,15 @@ export function fileChatStatus(file: ChatFile | undefined) {
   return file.extractedText?.trim() ? "ready" : "file_no_text";
 }
 
-async function filePassages(userId: string, file: ChatFile, query: string, limit: number): Promise<string[]> {
+async function filePassages(userId: string, file: ChatFile, query: string, limit: number): Promise<Passage[]> {
   if (canUseEmbeddings() && file.embeddingModel === activeEmbeddingModel) {
     // Provider timeouts still leave the stored text available for keyword retrieval.
     const embedding = await embedQuery(query).catch(() => null);
     if (embedding) {
       const vector = toPgVector(embedding);
-      const hits = await db.execute(sql`
-        SELECT c.content
+      const hits = await db.execute<{ content: string; page_number: number | null }>(sql`
+        WITH hits AS (SELECT c.content, c.file_id, c.page_number,
+          c.embedding <=> ${vector}::vector AS distance, c.chunk_index
         FROM file_chunks c
         JOIN file_objects ON file_objects.id = c.file_id
         WHERE ${fileChatCondition(userId, file.id)}
@@ -50,12 +54,32 @@ async function filePassages(userId: string, file: ChatFile, query: string, limit
           AND c.embedding IS NOT NULL
           AND c.embedding <=> ${vector}::vector <= ${1 - MIN_SEMANTIC_SIMILARITY}
         ORDER BY c.embedding <=> ${vector}::vector, c.chunk_index
-        LIMIT ${limit}
+        LIMIT ${limit})
+        SELECT content,
+          coalesce(hits.page_number, ${file.pdfPagesIndexed ? verifiedPdfPage(sql`hits.file_id`, sql`hits.content`) : sql`NULL`}) AS page_number
+        FROM hits ORDER BY distance, chunk_index
       `);
-      if (hits.length) return hits.map((hit) => String(hit.content));
+      if (hits.length) return hits.map((hit) => ({ text: hit.content, pageNumber: hit.page_number ?? undefined }));
     }
   }
 
+  if (file.pdfPagesIndexed) {
+    const pages = await db.execute<{ page_number: number; passage: string }>(sql`
+      WITH query AS (SELECT websearch_to_tsquery('english', ${query}) AS terms)
+      SELECT p.page_number, ts_headline('english', p.content, query.terms,
+        'StartSel=[[h]], StopSel=[[/h]], MaxFragments=2, MaxWords=80, MinWords=12') AS passage
+      FROM file_pdf_pages p JOIN file_objects ON file_objects.id = p.file_id
+      CROSS JOIN query
+      WHERE ${fileChatCondition(userId, file.id)}
+        AND to_tsvector('english', p.content) @@ query.terms
+      ORDER BY ts_rank_cd(to_tsvector('english', p.content), query.terms) DESC, p.page_number
+      LIMIT ${limit}
+    `);
+    if (pages.length) return pages.map((page) => ({
+      text: page.passage.replaceAll("[[h]]", "").replaceAll("[[/h]]", "").slice(0, 2000),
+      pageNumber: page.page_number,
+    }));
+  }
   const passages = chunkText(file.extractedText ?? "");
   const hits = await db.execute(sql`
     WITH query AS (SELECT websearch_to_tsquery('english', ${query}) AS terms)
@@ -68,7 +92,7 @@ async function filePassages(userId: string, file: ChatFile, query: string, limit
     ORDER BY ts_rank_cd(indexed.document, query.terms) DESC, passages.position
     LIMIT ${limit}
   `);
-  return hits.map((hit) => String(hit.content));
+  return hits.map((hit) => ({ text: String(hit.content) }));
 }
 
 const FILE_REFERENCE = "(?:(?:this|the|my) (?:file|document|doc|attachment|pdf|docx|spreadsheet|presentation|notes)|this)";
@@ -95,8 +119,15 @@ function asksForFileOverview(question: string): boolean {
   return OVERVIEW_REQUEST.test(normalized);
 }
 
-function overviewPassages(text: string, limit: number) {
-  const chunks = chunkText(text);
+async function overviewPassages(userId: string, file: ChatFile, limit: number) {
+  const pages = file.pdfPagesIndexed
+    ? await db.select({ text: filePdfPages.content, pageNumber: filePdfPages.pageNumber }).from(filePdfPages)
+      .innerJoin(fileObjects, eq(filePdfPages.fileId, fileObjects.id))
+      .where(fileChatCondition(userId, file.id)).orderBy(filePdfPages.pageNumber)
+    : [];
+  const chunks: Passage[] = pages.length
+    ? pages.flatMap((page) => chunkText(page.text).map((text) => ({ text, pageNumber: page.pageNumber })))
+    : chunkText(file.extractedText ?? "").map((text) => ({ text }));
   if (chunks.length <= limit) return { passages: chunks, sampled: false };
   if (limit === 1) return { passages: chunks.slice(0, 1), sampled: true };
   // Include the beginning and end without spending the entire answer budget on the introduction.
@@ -121,19 +152,20 @@ export async function answerFromFile(userId: string, file: ChatFile, question: s
   const limit = Math.min(topK, 8);
   const overview = asksForFileOverview(question);
   const evidence = overview
-    ? overviewPassages(file.extractedText ?? "", limit)
+    ? await overviewPassages(userId, file, limit)
     : { passages: await filePassages(userId, file, question, limit), sampled: false };
   if (!overview && !evidence.passages.length && previousQuestion
     && !asksForFileOverview(previousQuestion) && question.split(/\s+/).length <= 8) {
     evidence.passages = await filePassages(userId, file, previousQuestion, limit);
   }
-  const sources: SourceRef[] = evidence.passages.map((text, index) => ({
+  const sources: SourceRef[] = evidence.passages.map(({ text, pageNumber }, index) => ({
     id: index + 1,
     fileId: file.id,
     name: file.name,
     mime: file.mime,
     size: Number(file.size),
     snippets: [text],
+    ...(pageNumber && { pageNumber }),
   }));
   if (!sources.length) return { answer: NO_FILE_ANSWER, sources: [] };
 

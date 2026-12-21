@@ -13,11 +13,13 @@ import { shareUrl } from "./shares.js";
 import { getBoss, queueInTransaction, QUEUE } from "../jobs/queue.js";
 import { retryFileProcessing } from "../jobs/retry-file.js";
 import { activeEmbeddingModel } from "../lib/embedding.js";
+import { fileEvidenceRouter } from "./file-evidence.js";
 import { isReviewableUpload } from "../lib/upload-review.js";
 
 export const filesRouter = Router();
 
 filesRouter.use(ah(requireAuth));
+filesRouter.use("/:id/evidence", fileEvidenceRouter);
 
 /* -------------------------------------------------------------------------- */
 /* POST /api/files/upload-url                                                  */
@@ -59,6 +61,7 @@ async function startExtraction(tx: Transaction, row: FileObject) {
     .update(fileObjects)
     .set({
       status: "extracting",
+      uploadedAt: row.uploadedAt ?? new Date(),
       uploadExpiresAt: null,
       ...(reviewable && { originalName: row.originalName ?? row.name }),
     })

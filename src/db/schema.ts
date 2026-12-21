@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
   bigint,
+  boolean,
   customType,
   index,
   integer,
@@ -15,6 +16,7 @@ import {
   uuid,
   vector,
 } from "drizzle-orm/pg-core";
+import { SEARCH_TYPES, UPLOAD_WINDOWS } from "../lib/search-filters.js";
 
 /* -------------------------------------------------------------------------- */
 /* Custom column type for Postgres `tsvector` (full-text search).              */
@@ -60,6 +62,22 @@ export const users = pgTable("users", {
 export type User = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
 
+export const savedViews = pgTable(
+  "saved_views",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    q: text("query"),
+    type: text("file_type", { enum: SEARCH_TYPES }),
+    uploaded: text("uploaded_window", { enum: UPLOAD_WINDOWS }),
+    // Retain the collection ID after deletion so the view can show it as unavailable.
+    collection: uuid("collection_id"),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex("saved_views_user_name_unique").on(t.userId, sql`lower(${t.name})`)],
+);
+
 /* -------------------------------------------------------------------------- */
 /* file_objects — one row per uploaded file                                    */
 /* -------------------------------------------------------------------------- */
@@ -77,6 +95,8 @@ export const fileObjects = pgTable(
     storagePath: text("storage_path").notNull(),
     extractedText: text("extracted_text"),
     originalName: text("original_name"),
+    uploadedAt: timestamp("uploaded_at", { withTimezone: true }),
+    pdfPagesIndexed: boolean("pdf_pages_indexed").default(false).notNull(),
     ocrText: text("ocr_text"),
     reviewRevision: integer("review_revision").default(0).notNull(),
     imageTextStatus: imageTextStatus("image_text_status"),
@@ -128,6 +148,7 @@ export const fileChunks = pgTable(
       .notNull()
       .references(() => fileObjects.id, { onDelete: "cascade" }),
     chunkIndex: integer("chunk_index").notNull(),
+    pageNumber: integer("page_number"),
     content: text("content").notNull(),
     embedding: vector("embedding", { dimensions: 768 }),
     tokens: integer("tokens"),
@@ -140,6 +161,12 @@ export const fileChunks = pgTable(
 
 export type FileChunk = typeof fileChunks.$inferSelect;
 export type NewFileChunk = typeof fileChunks.$inferInsert;
+
+export const filePdfPages = pgTable("file_pdf_pages", {
+  fileId: uuid("file_id").notNull().references(() => fileObjects.id, { onDelete: "cascade" }),
+  pageNumber: integer("page_number").notNull(),
+  content: text("content").notNull(),
+}, (t) => [primaryKey({ columns: [t.fileId, t.pageNumber] })]);
 
 /* -------------------------------------------------------------------------- */
 /* collections — manual or auto-grouped sets of files                          */
@@ -254,6 +281,7 @@ export type SourceRef = {
   fileId: string;
   name: string;
   snippets: string[];
+  pageNumber?: number;
   /** File type + size, surfaced on the chat source card. Optional for back-compat
    * with messages persisted before these were captured. */
   mime?: string;

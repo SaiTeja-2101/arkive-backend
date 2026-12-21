@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { activeEmbeddingModel, canUseEmbeddings, embedQuery, toPgVector } from "./embedding.js";
 import type { SourceRef } from "../db/schema.js";
+import { verifiedPdfPage } from "./pdf-pages.js";
 
 /* -------------------------------------------------------------------------- */
 /* RAG helpers shared by every "ask Arkive" code path                          */
@@ -20,6 +21,7 @@ export type ChunkHit = {
   file_size: number | string;
   chunk_index: number;
   content: string;
+  page_number?: number | null;
   distance: number | string;
 };
 
@@ -63,7 +65,7 @@ async function retrieveSemanticPassages(userId: string, question: string, topK: 
   if (!queryEmbedding) return [];
   const vecLiteral = toPgVector(queryEmbedding);
   const hits = (await db.execute(sql`
-    SELECT
+    WITH hits AS (SELECT
       c.id,
       c.file_id,
       f.name AS file_name,
@@ -71,6 +73,7 @@ async function retrieveSemanticPassages(userId: string, question: string, topK: 
       f.size AS file_size,
       c.chunk_index,
       c.content,
+      c.page_number,
       c.embedding <=> ${vecLiteral}::vector AS distance
     FROM file_chunks c
     JOIN file_objects f ON f.id = c.file_id
@@ -79,23 +82,47 @@ async function retrieveSemanticPassages(userId: string, question: string, topK: 
       AND f.embedding_model = ${activeEmbeddingModel}
       AND c.embedding IS NOT NULL
     ORDER BY c.embedding <=> ${vecLiteral}::vector
-    LIMIT ${topK}
+    LIMIT ${topK})
+    SELECT hits.id, hits.file_id, hits.file_name, hits.file_mime, hits.file_size, hits.chunk_index, hits.content, hits.distance,
+      CASE WHEN hits.file_mime = 'application/pdf' THEN
+        coalesce(hits.page_number, ${verifiedPdfPage(sql`hits.file_id`, sql`hits.content`)}) END AS page_number
+    FROM hits ORDER BY distance, id
   `)) as unknown as ChunkHit[];
   return hits;
 }
 
 async function retrieveKeywordPassages(userId: string, question: string, topK: number): Promise<ChunkHit[]> {
   const hits = await db.execute(sql`
-    WITH query AS (SELECT websearch_to_tsquery('english', ${question}) AS terms)
+    WITH query AS (SELECT websearch_to_tsquery('english', ${question}) AS terms),
+    page_hits AS (
+      SELECT f.id, f.id AS file_id, f.name AS file_name, f.mime AS file_mime, f.size AS file_size,
+        0 AS chunk_index, 1 AS distance, p.page_number, f.created_at,
+        ts_rank_cd(to_tsvector('english', p.content), query.terms) AS score,
+        left(ts_headline('english', p.content, query.terms,
+          'StartSel=[[h]], StopSel=[[/h]], MaxFragments=2, MaxWords=70, MinWords=10'), 2000) AS content
+      FROM file_pdf_pages p
+      JOIN file_objects f ON f.id = p.file_id
+      CROSS JOIN query
+      WHERE f.user_id = ${userId} AND f.deleted_at IS NULL AND f.status = 'ready'
+        AND to_tsvector('english', p.content) @@ query.terms
+      ORDER BY score DESC, f.created_at DESC, f.id, p.page_number
+      LIMIT ${topK}
+    ),
+    file_hits AS (
     SELECT f.id, f.id AS file_id, f.name AS file_name, f.mime AS file_mime, f.size AS file_size,
-      0 AS chunk_index, 1 AS distance,
+      0 AS chunk_index, 1 AS distance, NULL::integer AS page_number, f.created_at,
+      ts_rank_cd(f.tsv, query.terms) AS score,
       left(ts_headline('english', coalesce(nullif(f.extracted_text, ''), f.name), query.terms,
         'StartSel=[[h]], StopSel=[[/h]], MaxFragments=2, MaxWords=70, MinWords=15'), 2000) AS content
     FROM file_objects f
     CROSS JOIN query
     WHERE f.user_id = ${userId} AND f.deleted_at IS NULL AND f.status = 'ready'
       AND f.tsv @@ query.terms
-    ORDER BY ts_rank_cd(f.tsv, query.terms) DESC, f.created_at DESC, f.id
+      AND NOT EXISTS (SELECT 1 FROM page_hits p WHERE p.file_id = f.id)
+    ORDER BY score DESC, f.created_at DESC, f.id
+    LIMIT ${topK})
+    SELECT * FROM (SELECT * FROM page_hits UNION ALL SELECT * FROM file_hits) sources
+    ORDER BY (page_number IS NOT NULL) DESC, score DESC, created_at DESC, id, page_number
     LIMIT ${topK}
   `) as unknown as ChunkHit[];
   return hits.map((hit) => ({ ...hit, content: hit.content.replaceAll("[[h]]", "").replaceAll("[[/h]]", "") }));
@@ -106,12 +133,13 @@ async function retrieveKeywordPassages(userId: string, question: string, topK: n
  * a file's id is the position of its first chunk in the retrieval ranking.
  */
 export function groupHitsBySource(hits: ChunkHit[]): GroupedSources {
-  const sourceByFile = new Map<string, SourceRef>();
+  const sourcesByLocation = new Map<string, SourceRef>();
   let nextId = 1;
   const orderedChunks: { source: SourceRef; chunk: ChunkHit }[] = [];
 
   for (const hit of hits) {
-    let source = sourceByFile.get(hit.file_id);
+    const key = hit.page_number ? hit.file_id + ":" + hit.page_number : hit.file_id;
+    let source = sourcesByLocation.get(key);
     if (!source) {
       source = {
         id: nextId++,
@@ -120,14 +148,15 @@ export function groupHitsBySource(hits: ChunkHit[]): GroupedSources {
         snippets: [],
         mime: hit.file_mime,
         size: typeof hit.file_size === "string" ? Number(hit.file_size) : hit.file_size,
+        ...(hit.page_number && { pageNumber: hit.page_number }),
       };
-      sourceByFile.set(hit.file_id, source);
+      sourcesByLocation.set(key, source);
     }
     source.snippets.push(hit.content);
     orderedChunks.push({ source, chunk: hit });
   }
 
-  return { sources: Array.from(sourceByFile.values()), orderedChunks };
+  return { sources: Array.from(sourcesByLocation.values()), orderedChunks };
 }
 
 /**

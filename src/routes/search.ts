@@ -9,6 +9,7 @@ import { activeEmbeddingModel, canUseEmbeddings, embedQuery, GeminiEmbeddingHttp
 import { GeminiBillingError } from "../lib/gemini-availability.js";
 import { WorkersAIError } from "../lib/workers-ai.js";
 import { MIN_SEMANTIC_SIMILARITY } from "../lib/rag.js";
+import { hasSearch, searchFiltersSchema, viewerTimeZone, type SearchFilters } from "../lib/search-filters.js";
 
 export const searchRouter = Router();
 searchRouter.use(ah(requireAuth));
@@ -29,14 +30,24 @@ searchRouter.use(ah(requireAuth));
 /* didn't fire (semantic-only match), fall back to the top vector chunk        */
 /* content trimmed to a short preview.                                         */
 /* -------------------------------------------------------------------------- */
-const SEARCH_TYPES = ["pdf", "document", "spreadsheet", "presentation", "image", "audio", "video", "other"] as const;
-
-const searchSchema = z.object({
-  q: z.string().trim().min(1).max(256),
-  type: z.enum(SEARCH_TYPES).optional(),
-  collection: z.string().uuid().optional(),
+const searchSchema = searchFiltersSchema.extend({
   limit: z.coerce.number().int().min(1).max(50).default(20),
-});
+  tz: viewerTimeZone.default("UTC"),
+}).refine(hasSearch);
+
+const uploadedAt = sql`coalesce(f.uploaded_at, f.created_at)`;
+
+function dateCondition(window: SearchFilters["uploaded"], timeZone: string) {
+  if (!window) return sql.empty();
+  const localNow = sql`now() AT TIME ZONE ${timeZone}`;
+  const start = window === "this-week" ? sql`date_trunc('week', ${localNow})` : sql`date_trunc('day', ${localNow})`;
+  const offsets = {
+    today: [0, 1], "this-week": [0, 7], "last-7-days": [-6, 1], "last-30-days": [-29, 1],
+  } as const;
+  const [before, after] = offsets[window];
+  return sql`AND ${uploadedAt} >= ((${start} + ${before}::int * interval '1 day') AT TIME ZONE ${timeZone})
+    AND ${uploadedAt} < ((${start} + ${after}::int * interval '1 day') AT TIME ZONE ${timeZone})`;
+}
 
 // Both search branches use the same file alias and classification. Filename
 // extensions handle uploads with generic or missing browser MIME information.
@@ -76,7 +87,7 @@ export type SearchResult = {
   rank: number;
   snippet: string;
   /** which side(s) of the hybrid produced this row */
-  source: "fts" | "vector" | "hybrid";
+  source: "fts" | "vector" | "hybrid" | "browse";
 };
 
 const HEADLINE_OPTS =
@@ -115,8 +126,12 @@ searchRouter.get(
         .status(400)
         .json({ error: "invalid_input", details: parsed.error.flatten() });
     }
-    const { q, limit, type, collection } = parsed.data;
-    const typeFilter = type ? sql`AND (${fileType}) = ${type}` : sql.empty();
+    const { q, limit, type, collection, uploaded, tz } = parsed.data;
+    const typeFilter = type === "image-text"
+      ? sql`AND ${mime} LIKE 'image/%' AND (nullif(btrim(f.ocr_text), '') IS NOT NULL
+          OR (f.ocr_text IS NULL AND f.image_text_status = 'ready'))`
+      : type ? sql`AND (${fileType}) = ${type}` : sql.empty();
+    const dateFilter = dateCondition(uploaded, tz);
     const collectionFilter = collection ? sql`
       AND EXISTS (
         SELECT 1 FROM file_collections fc
@@ -124,6 +139,18 @@ searchRouter.get(
         WHERE fc.file_id = f.id AND selected.id = ${collection} AND selected.user_id = ${u.id}
       )
     ` : sql.empty();
+
+    if (!q) {
+      const rows = await db.execute(sql`
+        SELECT f.id, f.name, f.mime, f.size, f.status, ${uploadedAt} AS "createdAt"
+        FROM file_objects f
+        WHERE f.user_id = ${u.id} AND f.deleted_at IS NULL AND f.status <> 'uploaded'
+        ${typeFilter} ${collectionFilter} ${dateFilter}
+        ORDER BY ${uploadedAt} DESC, f.id
+        LIMIT ${limit}
+      `);
+      return res.json({ results: rows.map((row) => ({ ...row, size: Number(row.size), rank: 0, snippet: "", source: "browse" })) });
+    }
 
     // Fire FTS and the query embedding in parallel. Vector search waits for
     // the embedding to come back, so embedding is the critical path.
@@ -135,7 +162,7 @@ searchRouter.get(
       AND ${aliasVector} @@ ${textQuery}`;
     const ftsPromise = db.execute(sql`
       SELECT
-        id, name, mime, size, status, created_at,
+        id, name, mime, size, status, ${uploadedAt} AS created_at,
         ts_headline(
           'english',
           CASE WHEN (${aliasMatch}) AND NOT (f.tsv @@ ${textQuery})
@@ -151,6 +178,7 @@ searchRouter.get(
         AND (f.tsv @@ ${textQuery} OR (${aliasMatch}))
         ${typeFilter}
         ${collectionFilter}
+        ${dateFilter}
       ORDER BY greatest(ts_rank_cd(f.tsv, ${textQuery}),
         CASE WHEN (${aliasMatch}) THEN ts_rank_cd(${aliasVector}, ${textQuery}) ELSE 0 END) DESC,
                f.created_at DESC, f.id
@@ -169,7 +197,7 @@ searchRouter.get(
         FROM (
           SELECT DISTINCT ON (c.file_id)
             c.file_id AS id,
-            f.name, f.mime, f.size, f.status, f.created_at,
+            f.name, f.mime, f.size, f.status, ${uploadedAt} AS created_at,
             c.content AS top_chunk,
             c.embedding <=> ${vecLiteral}::vector AS distance
           FROM file_chunks c
@@ -179,6 +207,7 @@ searchRouter.get(
             AND c.embedding IS NOT NULL
             ${typeFilter}
             ${collectionFilter}
+            ${dateFilter}
           ORDER BY c.file_id, c.embedding <=> ${vecLiteral}::vector
         ) per_file
         WHERE distance <= ${1 - MIN_SEMANTIC_SIMILARITY}

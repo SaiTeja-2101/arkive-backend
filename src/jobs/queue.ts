@@ -11,6 +11,7 @@ export const QUEUE = {
   EMBED: "embed-file",
   CATEGORIZE: "categorize-file",
   REVIEW: "suggest-upload-review",
+  EVIDENCE: "prepare-file-evidence",
   PURGE_TRASH: "purge-trash",
 } as const;
 
@@ -18,6 +19,7 @@ export type ExtractPayload = { fileId: string };
 export type EmbedPayload = { fileId: string };
 export type CategorizePayload = { fileId: string };
 export type ReviewPayload = { fileId: string };
+export type EvidencePayload = { fileId: string; kind: "transcript" | "pdf-pages" };
 export type PurgeTrashPayload = Record<string, never>;
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -99,6 +101,7 @@ export async function startBoss(): Promise<PgBoss> {
       retryDelay: 15,
       retryBackoff: true,
     });
+    await boss.createQueue(QUEUE.EVIDENCE, { retryLimit: 2, retryDelay: 30, retryBackoff: true });
     // Housekeeping: hard-delete files that have sat in Trash past the retention
     // window. Runs on a daily schedule (see registerPurgeTrashWorker).
     await boss.createQueue(QUEUE.PURGE_TRASH, {
