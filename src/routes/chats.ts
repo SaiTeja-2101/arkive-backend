@@ -4,6 +4,7 @@ import { z } from "zod";
 import { db } from "../db/client.js";
 import { chats, chatMessages, fileObjects, type SourceRef } from "../db/schema.js";
 import { requireAuth } from "../middleware/requireAuth.js";
+import { rateLimit } from "../middleware/rate-limit.js";
 import { ah } from "../lib/asyncHandler.js";
 import { streamChat, type ChatTurn } from "../lib/llm.js";
 import {
@@ -252,6 +253,7 @@ async function sendFileMessage(
 
 chatsRouter.post(
   "/:id/messages",
+  rateLimit("atlas"),
   ah(async (req, res) => {
     const u = req.user!;
     const { id: chatId } = idParam.parse(req.params);

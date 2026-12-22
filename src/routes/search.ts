@@ -4,6 +4,7 @@ import postgres from "postgres";
 import { z } from "zod";
 import { db } from "../db/client.js";
 import { requireAuth } from "../middleware/requireAuth.js";
+import { rateLimit } from "../middleware/rate-limit.js";
 import { ah } from "../lib/asyncHandler.js";
 import { activeEmbeddingModel, canUseEmbeddings, embedQuery, GeminiEmbeddingHttpError, toPgVector } from "../lib/embedding.js";
 import { GeminiBillingError } from "../lib/gemini-availability.js";
@@ -118,6 +119,7 @@ type VecRow = {
 
 searchRouter.get(
   "/",
+  rateLimit("search"),
   ah(async (req, res) => {
     const u = req.user!;
     const parsed = searchSchema.safeParse(req.query);

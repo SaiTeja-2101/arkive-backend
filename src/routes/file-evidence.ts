@@ -4,6 +4,7 @@ import { z } from "zod";
 import { db } from "../db/client.js";
 import { fileObjects, filePdfPages } from "../db/schema.js";
 import { getBoss, QUEUE, queueInTransaction } from "../jobs/queue.js";
+import { rateLimit } from "../middleware/rate-limit.js";
 import { ah } from "../lib/asyncHandler.js";
 import { supportsImageText } from "../lib/describe-image.js";
 
@@ -36,7 +37,7 @@ fileEvidenceRouter.get("/", ah(async (req, res) => {
   return res.json({ transcript: file.ocrText, imageState, pdfState });
 }));
 
-fileEvidenceRouter.post("/", ah(async (req, res) => {
+fileEvidenceRouter.post("/", rateLimit("processing"), ah(async (req, res) => {
   const id = fileId.safeParse(req.params.id);
   const kind = kindInput.safeParse(req.body?.kind);
   if (!id.success || !kind.success) return res.status(400).json({ error: "invalid_input" });

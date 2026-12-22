@@ -5,6 +5,15 @@ import ffmpegStatic from "ffmpeg-static";
 const optionalApiKey = z.string().trim().transform((value) => value || undefined).optional();
 
 const schema = z.object({
+  OPS_ALERT_WEBHOOK_URL: z.string().trim().refine((value) => {
+    if (!value) return true;
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "127.0.0.1");
+    } catch {
+      return false;
+    }
+  }, "Expected an HTTPS webhook URL").optional(),
   PORT: z.coerce.number().default(4000),
   CORS_ORIGIN: z.string().default("http://localhost:3000"),
   // Public base URL of the frontend, used to build share links

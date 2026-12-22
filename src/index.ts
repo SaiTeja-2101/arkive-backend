@@ -19,6 +19,8 @@ import { registerUploadReviewWorker } from "./jobs/upload-review.js";
 import { registerEvidenceWorker } from "./jobs/file-evidence.js";
 import { registerPurgeTrashWorker } from "./jobs/purge-trash.js";
 
+import { observeApiErrors, startOperationsMonitoring } from "./lib/ops-monitor.js";
+
 const app = express();
 
 // Don't advertise the framework.
@@ -30,6 +32,7 @@ app.use(
     credentials: true,
   }),
 );
+app.use(observeApiErrors);
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
@@ -50,8 +53,12 @@ app.use("/api/shares", sharesRouter);
 app.use("/api/share", publicShareRouter);
 
 const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
-  console.error("[error]", err);
-  if (res.headersSent) return;
+  if (err.type !== "entity.parse.failed" && err.type !== "entity.too.large") {
+    console.error("[api] handler failed", err instanceof Error ? err.name : "Error");
+  }
+  if (res.headersSent) return _next(err);
+  if (err.type === "entity.parse.failed") return res.status(400).json({ error: "invalid_json" });
+  if (err.type === "entity.too.large") return res.status(413).json({ error: "request_too_large" });
   res.status(500).json({ error: "internal_server_error" });
 };
 app.use(errorHandler);
@@ -65,12 +72,14 @@ async function main() {
   await registerEvidenceWorker(boss);
   await registerPurgeTrashWorker(boss);
 
+  const stopMonitoring = startOperationsMonitoring();
   const server = app.listen(env.PORT, () => {
     console.log(`arkive-backend listening on http://localhost:${env.PORT}`);
   });
 
   const shutdown = async (signal: string) => {
     console.log(`\n[${signal}] shutting down...`);
+    stopMonitoring();
     server.close();
     await stopBoss();
     process.exit(0);

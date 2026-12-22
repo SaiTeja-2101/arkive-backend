@@ -18,6 +18,10 @@ export function workersAIQuotaAvailable(): boolean {
   return Date.now() >= dailyQuotaResetAt;
 }
 
+export function workersAIQuotaReset(): number | undefined {
+  return workersAIQuotaAvailable() ? undefined : dailyQuotaResetAt;
+}
+
 export function assertWorkersAIQuota(): void {
   if (!workersAIQuotaAvailable()) throw new WorkersAIError(429, 3036);
 }

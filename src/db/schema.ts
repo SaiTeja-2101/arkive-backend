@@ -3,6 +3,7 @@ import {
   type AnyPgColumn,
   bigint,
   boolean,
+  check,
   customType,
   index,
   integer,
@@ -61,6 +62,20 @@ export const users = pgTable("users", {
 
 export type User = typeof users.$inferSelect;
 export type NewUser = typeof users.$inferInsert;
+
+export const apiRateLimits = pgTable(
+  "api_rate_limits",
+  {
+    userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    scope: text("scope").notNull(),
+    resetAt: timestamp("reset_at", { withTimezone: true }).notNull(),
+    hits: integer("hits").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.scope] }),
+    check("api_rate_limits_hits_check", sql`${table.hits} > 0`),
+  ],
+);
 
 export const savedViews = pgTable(
   "saved_views",

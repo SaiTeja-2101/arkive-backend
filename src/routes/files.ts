@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { fileObjects, shareLinks, uploadReviews, type FileObject } from "../db/schema.js";
+import { fileObjects, shareLinks, uploadReviews, users, type FileObject } from "../db/schema.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { supabaseAdmin } from "../lib/supabase-admin.js";
 import { withThumbUrls } from "../lib/thumb-urls.js";
@@ -14,6 +14,8 @@ import { getBoss, queueInTransaction, QUEUE } from "../jobs/queue.js";
 import { retryFileProcessing } from "../jobs/retry-file.js";
 import { activeEmbeddingModel } from "../lib/embedding.js";
 import { fileEvidenceRouter } from "./file-evidence.js";
+import { rateLimit } from "../middleware/rate-limit.js";
+import { STORAGE_QUOTA_BYTES } from "../lib/storage-quota.js";
 import { isReviewableUpload } from "../lib/upload-review.js";
 
 export const filesRouter = Router();
@@ -71,7 +73,7 @@ async function startExtraction(tx: Transaction, row: FileObject) {
   return file;
 }
 
-filesRouter.post("/upload-url", ah(async (req, res) => {
+filesRouter.post("/upload-url", rateLimit("uploads"), ah(async (req, res) => {
   const u = req.user!;
   const parsed = uploadUrlSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -83,21 +85,30 @@ filesRouter.post("/upload-url", ah(async (req, res) => {
   const safeName = name.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 200);
 
   const result = await db.transaction(async (tx) => {
-    const [inserted] = await tx.insert(fileObjects)
-      .values({ userId: u.id, name, mime, size, sha256, storagePath: `${u.id}/${randomUUID()}-${safeName}` })
-      .onConflictDoNothing()
-      .returning();
+    // Serialize reservations for this account across all API instances.
+    await tx.select({ id: users.id }).from(users).where(eq(users.id, u.id)).for("update");
 
-    const [row] = inserted ? [inserted] : await tx.select().from(fileObjects)
+    const [existing] = await tx.select().from(fileObjects)
       .where(and(eq(fileObjects.userId, u.id), eq(fileObjects.sha256, sha256), isNull(fileObjects.deletedAt)))
       .limit(1)
       .for("update");
+    let row = existing;
+    if (!existing) {
+      const [usage] = await tx.execute(sql`
+        SELECT COALESCE(SUM(size), 0)::bigint AS bytes FROM file_objects WHERE user_id = ${u.id}
+      `);
+      if (Number(usage.bytes) + size > STORAGE_QUOTA_BYTES) return { error: "storage_quota_exceeded" };
 
+      [row] = await tx.insert(fileObjects)
+        .values({ userId: u.id, name, mime, size, sha256, storagePath: `${u.id}/${randomUUID()}-${safeName}` })
+        .onConflictDoNothing()
+        .returning();
+    }
     if (!row) return { error: "upload_conflict" };
     if (row.status !== "uploaded") return { duplicate: true, file: row };
 
     // A retry may arrive after Storage accepted the bytes but before commit.
-    if (!inserted) {
+    if (existing) {
       if (row.size !== size) return { error: "upload_conflict" };
       const stored = await storedUpload(row);
       if (stored === "verified") {
@@ -123,13 +134,15 @@ filesRouter.post("/upload-url", ah(async (req, res) => {
     return { duplicate: false, file: row, signedUrl: data.signedUrl, storagePath: row.storagePath };
   });
 
-  if (result.error) return res.status(409).json({ error: result.error });
+  if (result.error) {
+    return res.status(result.error === "storage_quota_exceeded" ? 413 : 409).json({ error: result.error });
+  }
   return res.json(result);
 }));
 
 const commitSchema = z.object({ fileId: z.string().uuid() });
 
-filesRouter.post("/commit", ah(async (req, res) => {
+filesRouter.post("/commit", rateLimit("uploadCommits"), ah(async (req, res) => {
   const parsed = commitSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_input" });
 
@@ -143,6 +156,10 @@ filesRouter.post("/commit", ah(async (req, res) => {
     if (row.status !== "uploaded") return { file: row };
 
     const stored = await storedUpload(row);
+    if (stored === "size_mismatch") {
+      const { error } = await supabaseAdmin.storage.from(env.STORAGE_BUCKET).remove([row.storagePath]);
+      if (error && error.status !== 404 && error.statusCode !== "404") throw new Error("Could not discard invalid upload bytes");
+    }
     if (stored !== "verified") return {
       error: stored === "missing" ? "upload_missing" : "upload_size_mismatch",
     };
@@ -159,7 +176,7 @@ const retrySchema = z.object({
   stage: z.enum(["extract", "semantic"]).default("extract"),
 });
 
-filesRouter.post("/:id/retry", ah(async (req, res) => {
+filesRouter.post("/:id/retry", rateLimit("processing"), ah(async (req, res) => {
   const id = z.string().uuid().safeParse(req.params.id);
   const body = retrySchema.safeParse(req.body ?? {});
   if (!id.success || !body.success) return res.status(400).json({ error: "invalid_input" });
@@ -442,7 +459,7 @@ function serializeShare(row: {
   };
 }
 
-filesRouter.post("/:id/share", ah(async (req, res) => {
+filesRouter.post("/:id/share", rateLimit("sharing"), ah(async (req, res) => {
   const u = req.user!;
 
   const [file] = await db
@@ -469,6 +486,10 @@ filesRouter.post("/:id/share", ah(async (req, res) => {
 
 filesRouter.get("/:id/shares", ah(async (req, res) => {
   const u = req.user!;
+  const [file] = await db.select({ id: fileObjects.id }).from(fileObjects)
+    .where(and(eq(fileObjects.id, req.params.id), eq(fileObjects.userId, u.id), isNull(fileObjects.deletedAt)));
+  if (!file) return res.status(404).json({ error: "not_found" });
+
   const rows = await db
     .select({
       id: shareLinks.id,
@@ -572,50 +593,36 @@ filesRouter.delete("/:id", ah(async (req, res) => {
 /* detect that up front and return 409 rather than letting the UPDATE throw.   */
 /* -------------------------------------------------------------------------- */
 filesRouter.patch("/:id/restore", ah(async (req, res) => {
-  const u = req.user!;
+  const userId = req.user!.id;
+  const result = await db.transaction(async (tx) => {
+    const [file] = await tx.select({
+      sha256: fileObjects.sha256,
+      storagePath: fileObjects.storagePath,
+      size: fileObjects.size,
+    }).from(fileObjects).where(and(
+      eq(fileObjects.id, req.params.id),
+      eq(fileObjects.userId, userId),
+      sql`${fileObjects.deletedAt} IS NOT NULL`,
+    )).for("update");
+    if (!file) return "not_found";
 
-  const [row] = await db
-    .select({ sha256: fileObjects.sha256 })
-    .from(fileObjects)
-    .where(
-      and(
-        eq(fileObjects.id, req.params.id),
-        eq(fileObjects.userId, u.id),
-        sql`${fileObjects.deletedAt} IS NOT NULL`,
-      ),
-    )
-    .limit(1);
+    const [clash] = await tx.select({ id: fileObjects.id }).from(fileObjects).where(and(
+      eq(fileObjects.userId, userId),
+      eq(fileObjects.sha256, file.sha256),
+      isNull(fileObjects.deletedAt),
+    )).limit(1);
+    if (clash) return "duplicate_exists";
+    if (await storedUpload(file) !== "verified") return "file_unavailable";
 
-  if (!row) {
-    return res.status(404).json({ error: "not_found" });
-  }
+    await tx.update(fileObjects).set({ deletedAt: null }).where(eq(fileObjects.id, req.params.id));
+    return "restored";
+  }).catch((error: unknown) => {
+    if ((error as { code?: string } | null)?.code === "23505") return "duplicate_exists";
+    throw error;
+  });
 
-  const [clash] = await db
-    .select({ id: fileObjects.id })
-    .from(fileObjects)
-    .where(
-      and(
-        eq(fileObjects.userId, u.id),
-        eq(fileObjects.sha256, row.sha256),
-        isNull(fileObjects.deletedAt),
-      ),
-    )
-    .limit(1);
-
-  if (clash) {
-    return res.status(409).json({ error: "duplicate_exists" });
-  }
-
-  const [updated] = await db
-    .update(fileObjects)
-    .set({ deletedAt: null })
-    .where(and(eq(fileObjects.id, req.params.id), eq(fileObjects.userId, u.id)))
-    .returning({ id: fileObjects.id });
-
-  if (!updated) {
-    return res.status(404).json({ error: "not_found" });
-  }
-  res.json({ ok: true });
+  if (result !== "restored") return res.status(result === "not_found" ? 404 : 409).json({ error: result });
+  return res.json({ ok: true });
 }));
 
 /* -------------------------------------------------------------------------- */
@@ -626,30 +633,24 @@ filesRouter.patch("/:id/restore", ah(async (req, res) => {
 /* to already be soft-deleted, but in practice this is only called from Trash. */
 /* -------------------------------------------------------------------------- */
 filesRouter.delete("/:id/purge", ah(async (req, res) => {
-  const u = req.user!;
+  const userId = req.user!.id;
+  const result = await db.transaction(async (tx) => {
+    const [file] = await tx.select({ storagePath: fileObjects.storagePath, status: fileObjects.status })
+      .from(fileObjects).where(and(eq(fileObjects.id, req.params.id), eq(fileObjects.userId, userId)))
+      .for("update");
+    if (!file) return "not_found";
+    // Scheduled cleanup releases reservations after their upload URLs expire.
+    if (file.status === "uploaded") return "upload_reservation_active";
 
-  const [row] = await db
-    .select({ storagePath: fileObjects.storagePath })
-    .from(fileObjects)
-    .where(and(eq(fileObjects.id, req.params.id), eq(fileObjects.userId, u.id)))
-    .limit(1);
+    const { error } = await supabaseAdmin.storage.from(env.STORAGE_BUCKET).remove([file.storagePath]);
+    if (error) return "storage_cleanup_unavailable";
 
-  if (!row) {
-    return res.status(404).json({ error: "not_found" });
-  }
+    await tx.delete(fileObjects).where(eq(fileObjects.id, req.params.id));
+    return "purged";
+  });
 
-  const { error: rmErr } = await supabaseAdmin.storage
-    .from(env.STORAGE_BUCKET)
-    .remove([row.storagePath]);
-  if (rmErr) {
-    // Log but continue — an orphaned blob is preferable to a row we can't
-    // delete; the DB row is the source of truth for the user's archive.
-    console.error("[purge] storage remove failed", rmErr);
-  }
-
-  await db
-    .delete(fileObjects)
-    .where(and(eq(fileObjects.id, req.params.id), eq(fileObjects.userId, u.id)));
-
-  res.json({ ok: true });
+  if (result === "not_found") return res.status(404).json({ error: result });
+  if (result === "upload_reservation_active") return res.status(409).json({ error: result });
+  if (result === "storage_cleanup_unavailable") return res.status(503).json({ error: result });
+  return res.json({ ok: true });
 }));

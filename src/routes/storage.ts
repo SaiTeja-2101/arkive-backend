@@ -3,15 +3,10 @@ import { sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { ah } from "../lib/asyncHandler.js";
+import { STORAGE_QUOTA_BYTES } from "../lib/storage-quota.js";
 
 export const storageRouter = Router();
 storageRouter.use(ah(requireAuth));
-
-/**
- * Per-user storage quota. A single source of truth shared by the sidebar gauge
- * and the (Phase 12) Settings storage panel. Bump this when plans/billing land.
- */
-export const STORAGE_QUOTA_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
 
 /* -------------------------------------------------------------------------- */
 /* GET /api/storage — real usage for the current user                          */
@@ -20,7 +15,7 @@ export const STORAGE_QUOTA_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
 /*                                                                             */
 /* `byKind` buckets each file by a coarse, UI-friendly category derived from   */
 /* its mime — so the Settings breakdown ("Documents 1.2 GB · Images 300 MB")   */
-/* doesn't need a mime→label map on the client. Only non-deleted files count.  */
+/* doesn't need a mime→label map on the client. All reserved or stored bytes count.  */
 /* -------------------------------------------------------------------------- */
 storageRouter.get(
   "/",
@@ -30,6 +25,8 @@ storageRouter.get(
     const byKindRows = (await db.execute(sql`
       SELECT
         CASE
+          WHEN status = 'uploaded'      THEN 'Pending uploads'
+          WHEN deleted_at IS NOT NULL THEN 'Trash'
           WHEN mime = 'application/pdf' THEN 'PDFs'
           WHEN mime LIKE 'image/%'      THEN 'Images'
           WHEN mime LIKE 'audio/%'      THEN 'Audio'
@@ -40,9 +37,9 @@ storageRouter.get(
           ELSE 'Other'
         END                          AS "kind",
         COALESCE(SUM(size), 0)::bigint AS "bytes",
-        COUNT(*)::int                  AS "count"
+        (COUNT(*) FILTER (WHERE deleted_at IS NULL AND status <> 'uploaded'))::int                  AS "count"
       FROM file_objects
-      WHERE user_id = ${u.id} AND deleted_at IS NULL
+      WHERE user_id = ${u.id}
       GROUP BY 1
       ORDER BY "bytes" DESC
     `)) as unknown as Array<{ kind: string; bytes: string | number; count: number }>;
